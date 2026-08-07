@@ -1,0 +1,17 @@
+langchain
+langchain-core
+langchain-text-splitters
+langchain-openai
+langchain-community
+chromadb
+pypdf
+python-docx
+python-dotenv
+streamlit
+tiktoken
+sentence-transformers
+FlagEmbedding
+fastapi
+uvicorn[standard]
+slowapi
+python-multipart

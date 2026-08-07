@@ -1,0 +1,216 @@
+"""
+文档加载器模块
+
+负责加载和解析多种格式的学术文档（PDF、DOCX、TXT、MD），
+并使用 RecursiveCharacterTextSplitter 进行递归字符分块，
+为后续向量化与检索做准备。
+
+对外暴露的核心函数：
+    - load_single_file(file_path) -> List[Document]
+    - load_all_documents(dir_path)  -> List[Document]
+"""
+
+import os
+import logging
+from typing import List, Dict, Type
+
+from langchain_community.document_loaders import (
+    PyPDFLoader,
+    Docx2txtLoader,
+    TextLoader,
+)
+from langchain_community.document_loaders.base import BaseLoader
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_core.documents import Document
+
+from config import config
+from src.exceptions import DocumentLoadError, UnsupportedFormatError
+
+# ---------------------------------------------------------------------------
+# 模块级日志
+# ---------------------------------------------------------------------------
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# 支持的文件扩展名 → (Loader 类, 是否需要 encoding 参数)
+# ---------------------------------------------------------------------------
+LOADER_MAP: Dict[str, Type[BaseLoader]] = {
+    ".pdf":  PyPDFLoader,
+    ".docx": Docx2txtLoader,
+    ".txt":  TextLoader,
+    ".md":   TextLoader,          # Markdown 本质为纯文本，使用 TextLoader 加载
+}
+
+
+# ===================================================================
+# 内部工具函数
+# ===================================================================
+
+def _create_splitter() -> RecursiveCharacterTextSplitter:
+    """根据环境变量创建 RecursiveCharacterTextSplitter 实例。
+
+    分隔符按优先级从高到低排列：段落 → 换行 → 句号空格 → 词间空格 → 字符级。
+    """
+    return RecursiveCharacterTextSplitter(
+        chunk_size=config.CHUNK_SIZE,
+        chunk_overlap=config.CHUNK_OVERLAP,
+        separators=["\n\n", "\n", ". ", " ", ""],
+    )
+
+
+def _create_loader(file_path: str) -> BaseLoader:
+    """根据文件扩展名创建对应的 LangChain 文档加载器。
+
+    Args:
+        file_path: 待加载文件的绝对或相对路径。
+
+    Returns:
+        对应格式的 BaseLoader 实例。
+
+    Raises:
+        ValueError: 文件扩展名不在支持列表中。
+    """
+    ext = os.path.splitext(file_path)[1].lower()
+
+    if ext not in LOADER_MAP:
+        supported = ", ".join(LOADER_MAP.keys())
+        raise UnsupportedFormatError(
+            user_msg=f"不支持的文件格式 '.{ext}'，当前支持: {supported}",
+            detail=f"文件 '{file_path}' 的扩展名 '{ext}' 不在 LOADER_MAP 中。",
+        )
+
+    if ext == ".pdf":
+        return PyPDFLoader(file_path)
+    elif ext == ".docx":
+        return Docx2txtLoader(file_path)
+    else:   # .txt / .md — 纯文本统一使用 TextLoader
+        return TextLoader(file_path, encoding="utf-8")
+
+
+def _normalize_metadata(chunks: List[Document]) -> List[Document]:
+    """规范化每个文档块的元数据。
+
+    处理内容：
+        1. 将 source 字段统一为纯文件名（去除目录路径）。
+        2. 非 PDF 文档补充 page=None。
+        3. 按顺序写入 chunk_index。
+
+    Args:
+        chunks: 已分块的 Document 列表。
+
+    Returns:
+        元数据规范化后的同一列表（原地修改）。
+    """
+    for i, doc in enumerate(chunks):
+        meta = doc.metadata
+
+        # ---- source: 保留纯文件名 ----
+        raw_source = meta.get("source", "")
+        meta["source"] = os.path.basename(raw_source) if raw_source else "unknown"
+
+        # ---- page: 非 PDF 文档统一为 None ----
+        if "page" not in meta:
+            meta["page"] = None
+
+        # ---- chunk_index: 分块序号 ----
+        meta["chunk_index"] = i
+
+    return chunks
+
+
+# ===================================================================
+# 对外暴露的核心 API
+# ===================================================================
+
+def load_single_file(file_path: str) -> List[Document]:
+    """加载单个学术文档，按递归字符策略分块后返回。
+
+    支持格式：PDF / DOCX / TXT / MD。
+
+    Args:
+        file_path: 待加载文件的路径。
+
+    Returns:
+        分块后的 Document 列表，每块元数据包含 source / page / chunk_index。
+
+    Raises:
+        FileNotFoundError: 文件不存在。
+        ValueError: 文件格式不支持。
+        RuntimeError: 加载或解析过程中出现异常。
+    """
+    if not os.path.isfile(file_path):
+        raise DocumentLoadError(
+            user_msg=f"文件不存在: {os.path.basename(file_path)}",
+            detail=f"路径 '{file_path}' 不是有效的文件。",
+        )
+
+    logger.info("开始加载文档: %s", file_path)
+
+    try:
+        # 1. 创建加载器并读取原始文档
+        loader = _create_loader(file_path)
+        raw_docs: List[Document] = loader.load()
+        logger.info("原始文档加载完成，共 %d 页/段", len(raw_docs))
+
+        # 2. 执行递归分块
+        splitter = _create_splitter()
+        chunks: List[Document] = splitter.split_documents(raw_docs)
+        logger.info("分块完成，共产生 %d 个文本块", len(chunks))
+
+        # 3. 规范化元数据
+        _normalize_metadata(chunks)
+
+        return chunks
+
+    except (UnsupportedFormatError, DocumentLoadError):
+        raise
+    except Exception as exc:
+        logger.error("加载文档失败 '%s': %s", file_path, exc, exc_info=True)
+        raise DocumentLoadError(
+            user_msg=f"文档加载失败: {os.path.basename(file_path)}。请检查文件是否损坏或格式是否正确。",
+            detail=f"load_single_file('{file_path}') 异常: {exc}",
+        ) from exc
+
+
+def load_all_documents(dir_path: str) -> List[Document]:
+    """批量加载目录下所有支持的学术文档，汇总分块结果。
+
+    递归扫描目录，跳过不支持的文件格式；单个文件加载失败时记录警告
+    并继续处理剩余文件，不会中断整体流程。
+
+    Args:
+        dir_path: 目标目录路径（通常为 data/raw/）。
+
+    Returns:
+        所有成功加载并分块后的 Document 列表。
+    """
+    if not os.path.isdir(dir_path):
+        raise NotADirectoryError(f"目录不存在: {dir_path}")
+
+    all_chunks: List[Document] = []
+    supported_exts = tuple(LOADER_MAP.keys())
+
+    logger.info("开始批量加载文档，扫描目录: %s", dir_path)
+
+    # 递归遍历目录
+    for root, _dirs, files in os.walk(dir_path):
+        for filename in files:
+            ext = os.path.splitext(filename)[1].lower()
+
+            # 跳过不支持的格式
+            if ext not in supported_exts:
+                logger.debug("跳过不支持的文件格式: %s", filename)
+                continue
+
+            file_path = os.path.join(root, filename)
+
+            try:
+                chunks = load_single_file(file_path)
+                all_chunks.extend(chunks)
+                logger.info("✔ 已加载: %s (%d 块)", filename, len(chunks))
+            except Exception as exc:
+                logger.warning("✘ 跳过文件 '%s': %s", filename, exc)
+                continue
+
+    logger.info("批量加载完成，总计 %d 个文本块", len(all_chunks))
+    return all_chunks

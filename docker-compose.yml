@@ -1,0 +1,39 @@
+# ============================================================
+# 企业学术知识库 RAG 智能问答系统 — Docker Compose
+# ============================================================
+# 启动:  docker compose up -d
+# 停止:  docker compose down
+# 查看:  docker compose logs -f
+# ============================================================
+
+version: "3.9"
+
+services:
+  rag-kb:
+    image: rag-academic-kb:latest
+    container_name: rag-academic-kb
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8501:8501"    # Streamlit 前端
+      - "8000:8000"    # 预留 FastAPI
+    env_file:
+      - .env           # API Key 等敏感配置不进入镜像
+    environment:
+      # 容器内路径覆盖（确保与挂载目录一致）
+      - CHROMA_PERSIST_DIR=/app/data/chroma_db
+    volumes:
+      # 文档 — 上传的学术文档持久化
+      - ./data/raw:/app/data/raw
+      # 向量库 — ChromaDB 索引持久化
+      - ./data/chroma_db:/app/data/chroma_db
+      # 日志 — 运行日志持久化
+      - ./logs:/app/logs
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
