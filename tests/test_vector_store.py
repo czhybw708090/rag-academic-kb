@@ -5,6 +5,7 @@ vector_store 模块单元测试
 """
 
 import hashlib
+from types import SimpleNamespace
 from typing import List
 
 import pytest
@@ -66,9 +67,8 @@ class TestFetchExistingKeys:
 
     def test_returns_empty_for_none_metadatas(self) -> None:
         """如果没有元数据，返回空集合。"""
-        # _fetch_existing_keys 依赖 Chroma 实例，直接测试逻辑无法 mock
-        # 验证函数签名和行为
-        pass
+        store = SimpleNamespace(get=lambda **kwargs: {"metadatas": [None, {}]})
+        assert _fetch_existing_keys(store) == set()
 
 
 # ===================================================================
@@ -111,16 +111,9 @@ class TestAddDocuments:
     def test_empty_list_returns_early(self) -> None:
         """传入空列表时直接返回，不抛异常。"""
         from src.vector_store import add_documents_to_store
-        # 空列表不应触发任何异常
-        try:
-            add_documents_to_store([])
-        except Exception:
-            pass  # 可能因 API key 为 dummy 而失败，但不应因空列表本身失败
+        assert add_documents_to_store([]) is None
 
-    def test_documents_get_hash_metadata(self) -> None:
-        """入库的文档会被添加 doc_hash 元数据字段。"""
-        # 此测试依赖真实的 ChromaDB 和 embedding API，仅在集成测试运行
-        pass
+    # Real stable chunk IDs and metadata are checked in test_workflows.py.
 
 
 # ===================================================================
@@ -142,8 +135,4 @@ class TestSimilaritySearch:
         with pytest.raises(ValueError, match="查询字符串不能为空"):
             similarity_search("   ")
 
-    def test_top_k_override(self) -> None:
-        """top_k 参数可以覆盖默认值。"""
-        from src.vector_store import similarity_search
-        # 此测试依赖真实的向量库，跳过
-        pass
+    # Top-K mismatches are covered through the real HTTP entry point.

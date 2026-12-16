@@ -1,134 +1,21 @@
-# 配置说明
+# 配置
 
-本文档详解所有环境变量的含义、可选值和默认值。配置文件为项目根目录的 `.env`（从 `.env.example` 复制）。
+从项目根目录的 `.env.example` 复制为 `.env`。显式导出的环境变量优先于 `.env`。修改模型参数后重启进程。
 
----
+| 项目 | 默认与注意事项 |
+|---|---|
+| 生成模型 | `LLM_PROVIDER=deepseek`：设置 `DEEPSEEK_API_KEY`，默认 `DEEPSEEK_MODEL=deepseek-flash`；`LLM_PROVIDER=openai`：设置 `OPENAI_API_KEY`，选择 `OPENAI_MODEL`，未设置时兼容非 DeepSeek 的旧 `LLM_MODEL`，否则用 `gpt-4o-mini` |
+| 嵌入 | `EMBEDDING_PROVIDER=local`：先装 `requirements-local.txt`，默认 `BAAI/bge-small-zh-v1.5`。首次需模型缓存或下载；`openai` 模式需要 `OPENAI_API_KEY` |
+| Chroma | 新索引默认 `./data/chroma_v2`；变更嵌入模型或分块设置必须建新索引。文件系统目录由一个运行中的 UI 或 API 进程使用 |
+| 分块 | `CHUNK_SIZE=1000`，`CHUNK_OVERLAP=200`，重叠必须小于块大小 |
+| 检索 | `TOP_K=4`（1–20），`RERANK_PREFETCH_K=20`。`USE_RERANK=false`，可另装 `requirements-rerank.txt`；没有可用模型时回到粗排 |
+| 记忆 | `MEMORY_WINDOW=6`（0–20），0 不发送历史。API 默认单轮；网页每个会话独立 |
+| API | `API_KEY` 可用于可信本地客户端。默认监听回环地址，`API_PORT=8000`，`API_RATE_LIMIT=30/minute` 为问答限额，上传和健康查询各 10/minute |
+| 上传 | `MAX_FILE_MB=20`、`MAX_BATCH_FILES=10` 为应用限制。Streamlit 还有 `.streamlit/config.toml` 中的服务器限制；提高限额需同时检查代理和服务器内存 |
+| 日志 | `LOG_LEVEL=INFO`，使用进程标准日志，不输出问题正文或密钥；原有日志不更动 |
 
-## 快速配置
+本地嵌入不等于全程离线。问答会向配置的远端模型提供商发送提问、检索片段和保留的历史；请使用有权处理的文档。默认不做跨站开放，API Bearer Token 也不构成完整的多人知识库隔离。
 
-```bash
-cp .env.example .env
-# 编辑 .env，至少填入 OPENAI_API_KEY
-```
+`deepseek-chat` 和 `deepseek-reasoner` 已从 DeepSeek 官方接口退役。升级已有配置时，在本机的 `.env` 把 `DEEPSEEK_MODEL` 改为 `deepseek-flash` 并重启；不会自动修改已有 `.env`，也不替换非官方服务器上的同名模型。配置真实密钥时只在本机设置，不提交 Git 或发送给他人。[官方公告](https://api-docs.deepseek.com/news/news260424/) · [当前模型](https://api-docs.deepseek.com/quick_start/pricing/)
 
----
-
-## 必填项
-
-| 变量 | 说明 | 示例值 |
-|------|------|--------|
-| `OPENAI_API_KEY` | OpenAI API 密钥。如果 `EMBEDDING_PROVIDER=local` 则此项非必填，但 LLM 调用仍需要。 | `sk-proj-abc123...` |
-
-> **提示**：如果仅使用本地嵌入模型（`EMBEDDING_PROVIDER=local`）且不调用 LLM，可暂不填写。
-
----
-
-## 模型选择
-
-| 变量 | 默认值 | 可选值 | 说明 |
-|------|--------|--------|------|
-| `EMBEDDING_PROVIDER` | `openai` | `openai` / `local` | 嵌入模型提供方。`openai` 调用 OpenAI API（需密钥），`local` 使用 HuggingFace 本地模型（离线可用） |
-| `EMBEDDING_MODEL` | `text-embedding-3-small` | 任意 OpenAI 嵌入模型名 | 仅 `EMBEDDING_PROVIDER=openai` 时生效 |
-| `LOCAL_EMBEDDING_MODEL` | `BAAI/bge-small-zh-v1.5` | HuggingFace 模型 ID | 仅 `EMBEDDING_PROVIDER=local` 时生效。推荐中文场景使用 `bge-small-zh-v1.5`，英文使用 `bge-small-en-v1.5` |
-| `LLM_MODEL` | `gpt-3.5-turbo` | `gpt-3.5-turbo` / `gpt-4o` / `gpt-4o-mini` 等 | 大语言模型，影响回答质量和成本 |
-| `ANTHROPIC_API_KEY` | （空） | — | Anthropic API 密钥，后续支持 Claude 模型时使用 |
-
-### 嵌入模型 Provider 对比
-
-| 维度 | `openai` | `local` |
-|------|----------|---------|
-| 需要密钥 | ✅ OPENAI_API_KEY | ❌ 无需 |
-| 需要联网 | ✅ | ❌（首次下载模型除外） |
-| 速度 | 快（API 调用） | 取决于本地硬件 |
-| 模型大小 | — | ~100 MB |
-| 适用场景 | 生产环境、高质量 | 离线环境、数据隐私 |
-
----
-
-## ChromaDB
-
-| 变量 | 默认值 | 说明 |
-|------|--------|------|
-| `CHROMA_PERSIST_DIR` | `./data/chroma_db` | 向量数据库持久化路径。Docker 部署时应设为容器内路径（如 `/app/data/chroma_db`） |
-
----
-
-## RAG 检索参数
-
-| 变量 | 默认值 | 范围 | 说明 |
-|------|--------|------|------|
-| `TOP_K` | `4` | 1–50 | 最终返回的文本块数量。值越大上下文越丰富，但 Token 消耗增加 |
-| `CHUNK_SIZE` | `1000` | 100–8000 | 文档分块大小（字符数）。学术论文建议 800–1500 |
-| `CHUNK_OVERLAP` | `200` | 0–CHUNK_SIZE | 相邻块重叠字符数。防止关键信息被切断 |
-
----
-
-## 重排序（Rerank）
-
-| 变量 | 默认值 | 说明 |
-|------|--------|------|
-| `USE_RERANK` | `false` | 是否启用 BGE Reranker。`true`/`1`/`yes` 启用。启用后检索精度提升，但首次加载模型需时间 |
-| `RERANK_MODEL` | `BAAI/bge-reranker-v2-m3` | Reranker 模型 ID。也支持 `BAAI/bge-reranker-base`、`BAAI/bge-reranker-large` |
-| `RERANK_PREFETCH_K` | `20` | 预取数量。先从向量库粗排取 N 条，再精排至 TOP_K |
-
----
-
-## 对话记忆
-
-| 变量 | 默认值 | 范围 | 说明 |
-|------|--------|------|------|
-| `MEMORY_WINDOW` | `6` | 0–20 | 保留的最近对话轮数。`0` 表示无记忆，每问独立处理 |
-
----
-
-## API 服务
-
-| 变量 | 默认值 | 说明 |
-|------|--------|------|
-| `API_KEY` | （空） | FastAPI 鉴权密钥。为空则不启用鉴权，所有请求放行 |
-| `API_HOST` | `0.0.0.0` | FastAPI 监听地址 |
-| `API_PORT` | `8000` | FastAPI 监听端口 |
-| `API_RATE_LIMIT` | `30/minute` | 接口限流策略。格式：`次数/时间单位`（如 `100/hour`、`10/second`） |
-
----
-
-## 日志
-
-| 变量 | 默认值 | 可选值 | 说明 |
-|------|--------|--------|------|
-| `LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` | 日志级别。开发调试时可设为 `DEBUG` |
-| `LOG_FILE` | `logs/rag_system.log`（自动推导） | 任意路径 | 日志文件路径。Docker 中挂载到 `/app/logs/` |
-
----
-
-## 典型配置场景
-
-### 场景一：全 OpenAI 云端部署
-
-```ini
-OPENAI_API_KEY=sk-...
-EMBEDDING_PROVIDER=openai
-LLM_MODEL=gpt-4o-mini
-USE_RERANK=true
-API_KEY=my-production-key
-```
-
-### 场景二：本地离线部署（仅嵌入本地化）
-
-```ini
-EMBEDDING_PROVIDER=local
-LOCAL_EMBEDDING_MODEL=BAAI/bge-small-zh-v1.5
-OPENAI_API_KEY=sk-...   # LLM 仍需要
-LLM_MODEL=gpt-3.5-turbo
-API_KEY=                # 留空关闭鉴权
-```
-
-### 场景三：开发调试
-
-```ini
-OPENAI_API_KEY=sk-...
-LOG_LEVEL=DEBUG
-TOP_K=6
-MEMORY_WINDOW=10
-API_KEY=                # 开发阶段无需鉴权
-```
+OpenAI 的 `gpt-4o-mini` 已弃用，官方计划于 2027 年 1 月 14 日下线；迁移前请明确设置账户支持的 `OPENAI_MODEL`，并单独验证请求与用量。新版不自动替你切换付费模型。[官方退役清单](https://developers.openai.com/api/docs/deprecations)

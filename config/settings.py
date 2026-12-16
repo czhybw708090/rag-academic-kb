@@ -1,185 +1,118 @@
-"""
-统一配置管理模块
-
-从项目根目录 .env 文件加载环境变量，提供全局 Config 单例对象。
-所有模块通过 ``from config import config`` 导入同一实例。
-
-加载优先级：.env 文件 > 系统环境变量 > 类默认值
-"""
-
+"""Environment settings shared by the UI and API; effective options are per request."""
 import os
 from pathlib import Path
+from urllib.parse import urlparse
+
 from dotenv import load_dotenv
 
+from src.exceptions import ConfigError
 
-# ===================================================================
-# 项目根目录定位
-# ===================================================================
-# config/settings.py → config/ → 项目根目录
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(_PROJECT_ROOT / ".env", override=False)
+_invalid_numbers = []
 
 
-# ===================================================================
-# 加载 .env（优先项目根目录，回退当前工作目录）
-# ===================================================================
-_ENV_FILE = _PROJECT_ROOT / ".env"
-if _ENV_FILE.exists():
-    load_dotenv(_ENV_FILE, override=True)
-else:
-    load_dotenv(override=True)  # 兼容从非项目目录启动的情况
+def _integer(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError:
+        _invalid_numbers.append(name)
+        return default
 
 
-# ===================================================================
-# Config 单例
-# ===================================================================
+def _path(name: str, default: Path) -> Path:
+    return (_PROJECT_ROOT / os.getenv(name, str(default))).resolve()
+
 
 class Config:
-    """应用全局配置类，所有可配置项均从环境变量读取并提供默认值。
+    PROJECT_ROOT = _PROJECT_ROOT
+    DATA_DIR = _PROJECT_ROOT / "data"
+    RAW_DIR = DATA_DIR / "raw"
+    LOG_DIR = _PROJECT_ROOT / "logs"
 
-    访问方式：
-        from config import config
-        print(config.LLM_MODEL)         # → "gpt-3.5-turbo"
-        print(config.CHROMA_PERSIST_DIR)  # → "./data/chroma_db"
-    """
+    LLM_PROVIDER = os.getenv("LLM_PROVIDER", "deepseek").strip().lower()
+    OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+    DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "").strip()
+    LLM_MODEL = os.getenv("LLM_MODEL", "").strip()  # legacy OpenAI override
+    DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+    DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-flash")
+    OPENAI_MODEL = os.getenv("OPENAI_MODEL", "").strip()
 
-    # ---- 项目路径（自动推导，无需配置）----
-    PROJECT_ROOT: Path = _PROJECT_ROOT
-    DATA_DIR: Path = _PROJECT_ROOT / "data"
-    RAW_DIR: Path = _PROJECT_ROOT / "data" / "raw"
-    LOG_DIR: Path = _PROJECT_ROOT / "logs"
+    EMBEDDING_PROVIDER = os.getenv("EMBEDDING_PROVIDER", "local").strip().lower()
+    EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
+    LOCAL_EMBEDDING_MODEL = os.getenv("LOCAL_EMBEDDING_MODEL", "BAAI/bge-small-zh-v1.5")
+    CHROMA_PERSIST_DIR = str(_path("CHROMA_PERSIST_DIR", DATA_DIR / "chroma_v2"))
 
-    # ---- LLM / API 密钥 ----
-    LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "deepseek")
-    OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
-    DEEPSEEK_API_KEY: str = os.getenv("DEEPSEEK_API_KEY", "")
-    ANTHROPIC_API_KEY: str = os.getenv("ANTHROPIC_API_KEY", "")
+    TOP_K = _integer("TOP_K", 4)
+    CHUNK_SIZE = _integer("CHUNK_SIZE", 1000)
+    CHUNK_OVERLAP = _integer("CHUNK_OVERLAP", 200)
+    USE_RERANK = os.getenv("USE_RERANK", "false").lower() in ("1", "true", "yes")
+    RERANK_MODEL = os.getenv("RERANK_MODEL", "BAAI/bge-reranker-v2-m3")
+    RERANK_PREFETCH_K = _integer("RERANK_PREFETCH_K", 20)
+    MEMORY_WINDOW = _integer("MEMORY_WINDOW", 6)
 
-    # ---- LLM 模型选择 ----
-    LLM_MODEL: str = os.getenv("LLM_MODEL", "deepseek-chat")
-    DEEPSEEK_BASE_URL: str = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
-    DEEPSEEK_MODEL: str = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
-    OPENAI_MODEL: str = os.getenv("OPENAI_MODEL", "gpt-3.5-turbo")
+    API_KEY = os.getenv("API_KEY", "").strip()
+    API_HOST = os.getenv("API_HOST", "127.0.0.1")
+    API_PORT = _integer("API_PORT", 8000)
+    API_RATE_LIMIT = os.getenv("API_RATE_LIMIT", "30/minute")
+    MAX_FILE_MB = _integer("MAX_FILE_MB", 20)
+    MAX_BATCH_FILES = _integer("MAX_BATCH_FILES", 10)
+    LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
+    LOG_FILE = str(_path("LOG_FILE", LOG_DIR / "rag_system.log"))
 
-    # ---- 嵌入模型 ----
-    EMBEDDING_PROVIDER: str = os.getenv("EMBEDDING_PROVIDER", "local")
-    EMBEDDING_MODEL: str = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
-    LOCAL_EMBEDDING_MODEL: str = os.getenv(
-        "LOCAL_EMBEDDING_MODEL", "BAAI/bge-small-zh-v1.5"
-    )
+    @property
+    def generation_key_name(self) -> str:
+        return "DEEPSEEK_API_KEY" if self.LLM_PROVIDER == "deepseek" else "OPENAI_API_KEY"
 
-    # ---- ChromaDB 持久化 ----
-    CHROMA_PERSIST_DIR: str = os.getenv("CHROMA_PERSIST_DIR", "./data/chroma_db")
+    @property
+    def generation_key(self) -> str:
+        return getattr(self, self.generation_key_name)
 
-    # ---- RAG 检索与分块参数 ----
-    TOP_K: int = int(os.getenv("TOP_K", "4"))
-    CHUNK_SIZE: int = int(os.getenv("CHUNK_SIZE", "1000"))
-    CHUNK_OVERLAP: int = int(os.getenv("CHUNK_OVERLAP", "200"))
+    @property
+    def generation_model(self) -> str:
+        if self.LLM_PROVIDER == "deepseek":
+            return self.DEEPSEEK_MODEL
+        legacy = self.LLM_MODEL
+        return self.OPENAI_MODEL or (legacy if legacy and not legacy.startswith("deepseek-")
+                                     else "gpt-4o-mini")
 
-    # ---- 重排序（Rerank）----
-    USE_RERANK: bool = os.getenv("USE_RERANK", "false").lower() in ("1", "true", "yes")
-    RERANK_MODEL: str = os.getenv("RERANK_MODEL", "BAAI/bge-reranker-v2-m3")
-    RERANK_PREFETCH_K: int = int(os.getenv("RERANK_PREFETCH_K", "20"))
+    @property
+    def embedding_model(self) -> str:
+        return self.LOCAL_EMBEDDING_MODEL if self.EMBEDDING_PROVIDER == "local" else self.EMBEDDING_MODEL
 
-    # ---- 对话记忆 ----
-    MEMORY_WINDOW: int = int(os.getenv("MEMORY_WINDOW", "6"))
+    def validate(self, strict: bool = True, *, require_generation: bool = True) -> bool:
+        errors = [f"{name} 必须是整数" for name in _invalid_numbers]
+        if self.LLM_PROVIDER not in {"deepseek", "openai"}:
+            errors.append("LLM_PROVIDER 必须是 deepseek 或 openai")
+        elif require_generation and not self.generation_key:
+            errors.append(f"{self.generation_key_name} 未设置（LLM_PROVIDER={self.LLM_PROVIDER}）")
+        if (require_generation and self.LLM_PROVIDER == "deepseek"
+                and urlparse(self.DEEPSEEK_BASE_URL).hostname == "api.deepseek.com"
+                and self.DEEPSEEK_MODEL in {"deepseek-chat", "deepseek-reasoner"}):
+            errors.append("此 DeepSeek 官方模型名已退役，请在 .env 更新 DEEPSEEK_MODEL=deepseek-flash")
+        if self.EMBEDDING_PROVIDER not in {"local", "openai"}:
+            errors.append("EMBEDDING_PROVIDER 必须是 local 或 openai")
+        elif self.EMBEDDING_PROVIDER == "openai" and not self.OPENAI_API_KEY:
+            errors.append("OpenAI 嵌入需要 OPENAI_API_KEY")
+        ranges = {
+            "TOP_K": (1, 20), "CHUNK_SIZE": (100, 8000), "MEMORY_WINDOW": (0, 20),
+            "RERANK_PREFETCH_K": (1, 100), "API_PORT": (1, 65535),
+            "MAX_FILE_MB": (1, 100), "MAX_BATCH_FILES": (1, 20),
+        }
+        for name, (low, high) in ranges.items():
+            if not low <= getattr(self, name) <= high:
+                errors.append(f"{name} 必须在 {low}–{high} 之间")
+        if not 0 <= self.CHUNK_OVERLAP < self.CHUNK_SIZE:
+            errors.append("CHUNK_OVERLAP 必须大于等于 0 且小于 CHUNK_SIZE")
+        if errors and strict:
+            raise ConfigError(user_msg="配置错误：" + "；".join(errors))
+        return not errors
 
-    # ---- API 服务 ----
-    API_KEY: str = os.getenv("API_KEY", "")
-    API_HOST: str = os.getenv("API_HOST", "0.0.0.0")
-    API_PORT: int = int(os.getenv("API_PORT", "8000"))
-    API_RATE_LIMIT: str = os.getenv("API_RATE_LIMIT", "30/minute")
-
-    # ---- 日志 ----
-    LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO")
-    LOG_FILE: str = os.getenv("LOG_FILE", str(_PROJECT_ROOT / "logs" / "rag_system.log"))
-
-    @classmethod
-    def validate(cls, strict: bool = True) -> bool:
-        """校验必要配置项（启动时调用）。
-
-        Args:
-            strict: 若为 True，缺失必填项时抛出 ConfigError；若为 False，仅返回 False。
-
-        Returns:
-            True 如果所有必要配置均已正确设置。
-
-        Raises:
-            ConfigError: strict=True 且存在配置缺失/错误时抛出。
-        """
-        from src.exceptions import ConfigError
-
-        errors: list[str] = []
-
-        # ---- 必填项（根据 LLM_PROVIDER 校验对应密钥）----
-        if cls.LLM_PROVIDER == "deepseek":
-            if not cls.DEEPSEEK_API_KEY:
-                errors.append("DEEPSEEK_API_KEY：未设置。LLM_PROVIDER=deepseek 时需要有效的 DeepSeek API Key。")
-            elif not cls.DEEPSEEK_API_KEY.startswith("sk-") and len(cls.DEEPSEEK_API_KEY) < 20:
-                errors.append("DEEPSEEK_API_KEY：格式异常，有效的 DeepSeek Key 通常以 'sk-' 开头。")
-        else:
-            if not cls.OPENAI_API_KEY:
-                errors.append("OPENAI_API_KEY：未设置。LLM_PROVIDER=openai 时需要有效的 OpenAI API Key。")
-            elif not cls.OPENAI_API_KEY.startswith(("sk-", "sk-proj-")) and len(cls.OPENAI_API_KEY) < 20:
-                errors.append("OPENAI_API_KEY：格式异常，有效的 OpenAI Key 通常以 'sk-' 开头。")
-
-        # ---- 数值范围校验 ----
-        if cls.TOP_K < 1 or cls.TOP_K > 50:
-            errors.append(f"TOP_K：值 {cls.TOP_K} 超出合理范围（1-50），请检查 .env 配置。")
-
-        if cls.CHUNK_SIZE < 100 or cls.CHUNK_SIZE > 8000:
-            errors.append(f"CHUNK_SIZE：值 {cls.CHUNK_SIZE} 超出合理范围（100-8000）。")
-
-        if cls.CHUNK_OVERLAP >= cls.CHUNK_SIZE:
-            errors.append(
-                f"CHUNK_OVERLAP（{cls.CHUNK_OVERLAP}）必须小于 CHUNK_SIZE（{cls.CHUNK_SIZE}）。"
-            )
-
-        if cls.MEMORY_WINDOW < 0:
-            errors.append(f"MEMORY_WINDOW：不能为负数（当前值: {cls.MEMORY_WINDOW}）。")
-
-        # ---- 目录可写性检查（仅检查父目录存在性）----
-        chroma_parent = Path(cls.CHROMA_PERSIST_DIR).parent
-        if not chroma_parent.exists():
-            errors.append(f"CHROMA_PERSIST_DIR 的父目录不存在: {chroma_parent}")
-
-        if errors:
-            msg = "配置校验失败，请修正以下问题：\n  • " + "\n  • ".join(errors)
-            if strict:
-                raise ConfigError(user_msg=msg, detail=msg)
-            return False
-
-        return True
-
-    @classmethod
-    def display(cls) -> str:
-        """返回多行配置摘要（隐藏敏感值）。"""
-        def _mask(key: str) -> str:
-            if key and len(key) >= 6:
-                return "***" + key[-6:]
-            return "(not set)"
-
-        return (
-            f"Project Root      : {cls.PROJECT_ROOT}\n"
-            f"LLM Provider      : {cls.LLM_PROVIDER}\n"
-            f"LLM Model         : {cls.LLM_MODEL}\n"
-            f"DeepSeek Key      : {_mask(cls.DEEPSEEK_API_KEY)}\n"
-            f"OpenAI Key        : {_mask(cls.OPENAI_API_KEY)}\n"
-            f"Embedding Provider: {cls.EMBEDDING_PROVIDER}\n"
-            f"Embedding Model   : {cls.EMBEDDING_MODEL}\n"
-            f"Local Emb Model   : {cls.LOCAL_EMBEDDING_MODEL}\n"
-            f"Chroma Dir        : {cls.CHROMA_PERSIST_DIR}\n"
-            f"Top-K             : {cls.TOP_K}\n"
-            f"Chunk Size        : {cls.CHUNK_SIZE}\n"
-            f"Chunk Overlap     : {cls.CHUNK_OVERLAP}\n"
-            f"Use Rerank        : {cls.USE_RERANK}\n"
-            f"Rerank Model      : {cls.RERANK_MODEL}\n"
-            f"Memory Window     : {cls.MEMORY_WINDOW}\n"
-            f"API Port          : {cls.API_PORT}\n"
-            f"API Rate Limit    : {cls.API_RATE_LIMIT}\n"
-            f"API Auth          : {'enabled' if cls.API_KEY else 'disabled'}\n"
-            f"Log Level         : {cls.LOG_LEVEL}"
-        )
+    def display(self) -> str:
+        return (f"LLM: {self.LLM_PROVIDER}/{self.generation_model}\n"
+                f"Embedding: {self.EMBEDDING_PROVIDER}/{self.embedding_model}\n"
+                f"Top-K: {self.TOP_K}\nRerank: {self.USE_RERANK}\n"
+                f"API auth enabled: {bool(self.API_KEY)}")
 
 
-# 全局可配置单例 — 所有模块统一导入点
 config = Config()

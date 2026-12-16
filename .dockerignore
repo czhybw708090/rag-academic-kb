@@ -73,3 +73,6 @@ run.bat
 Dockerfile
 docker-compose.yml
 .dockerignore
+
+data/chroma_v2/
+data/rebuilt/

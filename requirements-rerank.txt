@@ -1,0 +1,2 @@
+# Optional extra for BGE reranking; not required for vector-only retrieval.
+FlagEmbedding>=1.3,<2

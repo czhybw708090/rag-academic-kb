@@ -12,6 +12,7 @@
 """
 
 import logging
+import math
 from typing import TYPE_CHECKING, List, Optional
 
 from langchain_core.documents import Document
@@ -45,7 +46,7 @@ def is_reranker_available() -> bool:
         from FlagEmbedding import FlagReranker  # noqa: F401
         _reranker_available = True
         logger.info("BGE Reranker 可用")
-    except ImportError:
+    except Exception:
         _reranker_available = False
         logger.warning(
             "FlagEmbedding 未安装，重排序功能不可用。"
@@ -54,7 +55,7 @@ def is_reranker_available() -> bool:
     return _reranker_available
 
 
-def _get_reranker() -> Optional["FlagReranker"]:
+def _get_reranker(enabled: bool) -> Optional["FlagReranker"]:
     """延迟初始化 BGE Reranker 模型（首次调用时加载）。
 
     Returns:
@@ -64,7 +65,7 @@ def _get_reranker() -> Optional["FlagReranker"]:
     if _reranker is not None:
         return _reranker
 
-    if not config.USE_RERANK:
+    if not enabled:
         return None
 
     if not is_reranker_available():
@@ -76,7 +77,7 @@ def _get_reranker() -> Optional["FlagReranker"]:
         logger.info("正在加载 Reranker 模型: %s ...", config.RERANK_MODEL)
         _reranker = FlagReranker(
             config.RERANK_MODEL,
-            use_fp16=True,  # 半精度加速推理
+            use_fp16=False,  # Keep the optional local path CPU-compatible.
         )
         logger.info("✔ Reranker 模型加载完成: %s", config.RERANK_MODEL)
         return _reranker
@@ -89,6 +90,7 @@ def rerank(
     query: str,
     documents: List[Document],
     top_k: Optional[int] = None,
+    *, enabled: bool | None = None,
 ) -> List[Document]:
     """对检索结果进行重排序，返回精排后的 top-k 文档。
 
@@ -113,14 +115,12 @@ def rerank(
     if not documents:
         return documents
 
-    reranker = _get_reranker()
+    if len(documents) == 1:
+        return documents[:k]
+    reranker = _get_reranker(config.USE_RERANK if enabled is None else enabled)
     if reranker is None:
         logger.debug("重排序不可用，回退到原始排序（取前 %d 条）", k)
         return documents[:k]
-
-    if len(documents) <= k:
-        logger.debug("文档数 %d ≤ top_k %d，无需重排序", len(documents), k)
-        return documents
 
     try:
         # 构建 (query, doc_content) 对
@@ -130,8 +130,12 @@ def rerank(
         scores = reranker.compute_score(pairs, normalize=True)
 
         # 单文档场景处理：compute_score 可能返回标量
-        if not isinstance(scores, list):
-            scores = [scores]
+        try:
+            scores = [float(score) for score in scores]
+        except TypeError:
+            scores = [float(scores)]
+        if len(scores) != len(documents) or not all(math.isfinite(x) for x in scores):
+            return documents[:k]
 
         # 将分数附加到文档元数据，按分数降序排列
         scored_docs = list(zip(scores, documents))
@@ -141,7 +145,7 @@ def rerank(
 
         # 将重排序分数写入元数据（供调试/展示）
         for score, doc in scored_docs[:k]:
-            doc.metadata["rerank_score"] = round(float(score), 4)
+            doc.metadata["rerank_score"] = round(score, 4)
 
         logger.info(
             "重排序完成 | 输入 %d 条 → 输出 %d 条 | top-1 分数: %.4f",

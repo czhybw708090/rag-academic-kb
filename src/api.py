@@ -1,338 +1,189 @@
-"""
-FastAPI 接口模块
-
-提供标准 HTTP API，支持文档上传、RAG 问答、健康检查。
-鉴权：通过 ``API_KEY`` 环境变量配置，请求时携带 ``Authorization: Bearer <key>``。
-限流：基于 slowapi，默认 30 次/分钟（可通过 ``API_RATE_LIMIT`` 配置）。
-
-启动方式:
-    uvicorn src.api:app --host 0.0.0.0 --port 8000
-"""
-
-import time
-import tempfile
+"""FastAPI entry point for the single-owner local knowledge base."""
+import hmac
 import logging
-from pathlib import Path
-from typing import Any, Dict, List, Optional
+import time
+from typing import Optional
 
-from fastapi import FastAPI, File, HTTPException, Depends, UploadFile, status
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from pydantic import BaseModel, Field
-
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from limits import parse as parse_rate_limit
+from pydantic import BaseModel, Field, field_validator
 from slowapi import Limiter, _rate_limit_exceeded_handler
-from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
+from starlette.responses import JSONResponse
 
 from config import config
-from src.document_loader import load_single_file
-from src.vector_store import init_vector_store, add_documents_to_store
+from src.exceptions import RAGException
 from src.rag_engine import generate_answer
+from src.vector_store import ingest_file, kb_stats
 
-# ---------------------------------------------------------------------------
-# 日志
-# ---------------------------------------------------------------------------
-logger = logging.getLogger("api")
+logger = logging.getLogger(__name__)
+app = FastAPI(title="企业学术知识库 RAG 智能问答 API", version="1.3.0",
+              docs_url="/api/docs", redoc_url="/api/redoc")
+class _UploadBodyLimit:
+    """Bound bytes read by the multipart parser, before files reach the endpoint."""
+    def __init__(self, app):
+        self.app = app
 
-# ---------------------------------------------------------------------------
-# 应用初始化
-# ---------------------------------------------------------------------------
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["path"] != "/api/upload":
+            return await self.app(scope, receive, send)
+        maximum = (config.MAX_FILE_MB * config.MAX_BATCH_FILES + 1) * 1024**2
+        total = 0
+        length = dict(scope.get("headers", [])).get(b"content-length", b"")
+        if length.isdigit() and int(length) > maximum:
+            return await JSONResponse({"detail": "上传请求超出总大小限制。"}, 413)(scope, receive, send)
 
-app = FastAPI(
-    title="企业学术知识库 RAG 智能问答 API",
-    description="基于 LangChain + ChromaDB 的学术文档检索增强生成接口",
-    version="1.0.0",
-    docs_url="/api/docs",
-    redoc_url="/api/redoc",
-)
+        async def bounded_receive():
+            nonlocal total
+            message = await receive()
+            total += len(message.get("body", b""))
+            if total > maximum:
+                raise HTTPException(413, "上传请求超出总大小限制。")
+            return message
 
-# CORS — 允许前端跨域调用
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+        await self.app(scope, bounded_receive, send)
 
-# ---------------------------------------------------------------------------
-# 鉴权
-# ---------------------------------------------------------------------------
+
+app.add_middleware(_UploadBodyLimit)
 security = HTTPBearer(auto_error=False)
+_START = time.monotonic()
 
-AUTH_ENABLED = bool(config.API_KEY)
+try:
+    parse_rate_limit(config.API_RATE_LIMIT)
+    _query_limit = config.API_RATE_LIMIT
+except (TypeError, ValueError):
+    _query_limit = "30/minute"
+    logger.warning("API_RATE_LIMIT 格式无效，已采用默认限制。请检查配置。")
 
-SUPPORTED_EXTS = {".pdf", ".docx", ".txt", ".md"}
-
-
-def verify_api_key(
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
-) -> bool:
-    """验证请求中的 API Key。
-
-    若未配置 API_KEY（即鉴权关闭），所有请求放行。
-    若已配置，则要求 Header 中携带 ``Authorization: Bearer <key>``。
-    """
-    if not AUTH_ENABLED:
-        return True
-    if credentials is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="缺少鉴权信息。请在 Header 中添加 Authorization: Bearer <your-api-key>",
-        )
-    if credentials.credentials != config.API_KEY:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="API Key 无效。",
-        )
-    return True
-
-
-# ---------------------------------------------------------------------------
-# 限流
-# ---------------------------------------------------------------------------
-limiter = Limiter(key_func=get_remote_address, default_limits=[config.API_RATE_LIMIT])
+limiter = Limiter(key_func=get_remote_address)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
-# ---------------------------------------------------------------------------
-# 启动事件
-# ---------------------------------------------------------------------------
 
-@app.on_event("startup")
-async def startup_event() -> None:
-    """应用启动时初始化向量库。"""
-    logger.info("═" * 50)
-    logger.info("FastAPI 服务启动中...")
-    logger.info("配置摘要:\n%s", config.display())
-    try:
-        init_vector_store()
-        logger.info("✔ 向量库初始化完成")
-    except Exception as exc:
-        logger.error("向量库初始化失败: %s", exc)
+def verify_api_key(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)):
+    if not config.API_KEY:
+        return
+    if credentials is None or not hmac.compare_digest(
+        credentials.credentials.encode(), config.API_KEY.encode()
+    ):
+        raise HTTPException(401, "需要有效的 API 密钥。", headers={"WWW-Authenticate": "Bearer"})
 
-# ---------------------------------------------------------------------------
-# Pydantic 模型
-# ---------------------------------------------------------------------------
 
 class QueryRequest(BaseModel):
-    """问答请求体。"""
-    question: str = Field(..., description="用户问题", min_length=1, max_length=5000)
-    top_k: Optional[int] = Field(default=None, ge=1, le=20, description="检索数量（默认使用配置值）")
+    question: str = Field(min_length=1, max_length=5000)
+    top_k: int | None = Field(default=None, ge=1, le=20)
+    use_rerank: bool | None = None
+
+    @field_validator("question")
+    @classmethod
+    def strip_question(cls, text):
+        if not text.strip():
+            raise ValueError("问题不能为空")
+        return text.strip()
 
 
 class SourceItem(BaseModel):
-    """引用来源。"""
-    index: int = Field(..., description="来源编号")
-    source: str = Field(..., description="文件名")
-    page: Optional[int] = Field(default=None, description="页码")
-    snippet: str = Field(..., description="文本片段（前200字符）")
+    index: int
+    source: str
+    page: int | None = None
+    snippet: str = ""
+    document_id: str | None = None
+    rerank_score: float | None = None
 
 
 class QueryResponse(BaseModel):
-    """问答响应体。"""
-    answer: str = Field(..., description="回答正文")
-    sources: List[SourceItem] = Field(default_factory=list, description="引用来源列表")
-    elapsed_seconds: float = Field(..., description="处理耗时（秒）")
-    status: str = Field(..., description="状态：success / error")
-    error: Optional[str] = Field(default=None, description="错误描述")
+    answer: str
+    sources: list[SourceItem] = Field(default_factory=list)
+    elapsed_seconds: float
+    status: str
+    error: str | None = None
+    citation_status: str | None = None
 
 
 class UploadResponse(BaseModel):
-    """上传响应体。"""
-    filename: str = Field(..., description="文件名")
-    chunks: int = Field(..., description="产生的文本块数量")
-    status: str = Field(..., description="状态：ok / error")
-    message: Optional[str] = Field(default=None, description="错误信息")
+    filename: str
+    chunks: int
+    status: str
+    message: str | None = None
+    new_chunks: int = 0
+    document_id: str | None = None
+    outcome: str | None = None
 
 
 class HealthResponse(BaseModel):
-    """健康检查响应体。"""
-    status: str = Field(..., description="服务状态")
-    version: str = Field(..., description="API 版本")
-    kb_documents: int = Field(default=0, description="知识库文档数")
-    kb_chunks: int = Field(default=0, description="知识库文本块数")
-    uptime_seconds: float = Field(..., description="服务运行时长")
+    status: str
+    version: str
+    kb_documents: int = 0
+    kb_chunks: int = 0
+    uptime_seconds: float
+    generation_configured: bool
+    error: str | None = None
 
 
-# ---------------------------------------------------------------------------
-# 启动时间
-# ---------------------------------------------------------------------------
-_START_TIME = time.time()
-
-
-def _kb_stats() -> Dict[str, int]:
-    """获取知识库统计。"""
+@app.get("/health", response_model=HealthResponse)
+@limiter.limit("10/minute")
+def health_check(request: Request, response: Response) -> HealthResponse:
+    health = {"version": app.version, "uptime_seconds": round(time.monotonic() - _START, 1),
+              "generation_configured": bool(config.generation_key)}
     try:
-        store = init_vector_store()
-        result = store.get()
-        metadatas = result.get("metadatas") or [] if result else []
-        chunk_count = len(metadatas)
-        sources: set = set()
-        for meta in metadatas:
-            if meta and meta.get("source"):
-                sources.add(meta["source"])
-        return {"documents": len(sources), "chunks": chunk_count}
+        config.validate(require_generation=False)
+        stats = kb_stats(probe=True)
     except Exception:
-        return {"documents": 0, "chunks": 0}
+        response.status_code = 503
+        return HealthResponse(status="unavailable", error="知识库或配置不可用。", **health)
+    return HealthResponse(status="healthy", kb_documents=stats["documents"],
+                          kb_chunks=stats["chunks"], **health)
 
 
-# ===================================================================
-# 接口
-# ===================================================================
-
-@app.get("/health", response_model=HealthResponse, tags=["系统"])
+@app.post("/api/upload", response_model=list[UploadResponse], dependencies=[Depends(verify_api_key)])
 @limiter.limit("10/minute")
-async def health_check(request=None) -> HealthResponse:
-    """健康检查接口。
-
-    返回服务状态、知识库统计和运行时长。无需鉴权。
-    """
-    stats = _kb_stats()
-    return HealthResponse(
-        status="healthy",
-        version="1.0.0",
-        kb_documents=stats["documents"],
-        kb_chunks=stats["chunks"],
-        uptime_seconds=round(time.time() - _START_TIME, 1),
-    )
-
-
-@app.post("/api/upload", response_model=List[UploadResponse], tags=["文档"])
-@limiter.limit("10/minute")
-async def upload_documents(
-    files: List[UploadFile] = File(..., description="学术文档（PDF/DOCX/TXT/MD）"),
-    _auth: bool = Depends(verify_api_key),
-    request=None,
-) -> List[UploadResponse]:
-    """文档上传接口 — 支持单文件或批量上传。
-
-    上传的文档将自动解析分块并写入向量库。
-
-    Args:
-        files: 一个或多个文档文件。
-
-    Returns:
-        每个文件的处理结果列表。
-    """
-    results: List[UploadResponse] = []
-
-    for file in files:
-        # 校验扩展名
-        ext = Path(file.filename or "unknown").suffix.lower()
-        if ext not in SUPPORTED_EXTS:
-            results.append(UploadResponse(
-                filename=file.filename or "unknown",
-                chunks=0,
-                status="error",
-                message=f"不支持的文件格式 '{ext}'。支持: {', '.join(sorted(SUPPORTED_EXTS))}",
-            ))
-            continue
-
-        # 保存临时文件
-        tmp_path = None
+def upload_documents(
+    request: Request,
+    files: list[UploadFile] = File(...),
+    document_id: str | None = Form(default=None, max_length=40),
+) -> list[UploadResponse]:
+    if len(files) > config.MAX_BATCH_FILES:
+        raise HTTPException(413, f"每批最多上传 {config.MAX_BATCH_FILES} 个文件。")
+    if document_id is not None and len(files) != 1:
+        raise HTTPException(422, "更新现有文档时请只提交一个文件。")
+    try:
+        config.validate(require_generation=False)
+    except RAGException as exc:
+        raise HTTPException(503, exc.user_msg) from None
+    results = []
+    limit = config.MAX_FILE_MB * 1024**2
+    for uploaded in files:
+        filename = (uploaded.filename or "unknown").replace("\\", "/").rsplit("/", 1)[-1]
         try:
-            content = await file.read()
-            with tempfile.NamedTemporaryFile(
-                suffix=ext, delete=False, dir=config.RAW_DIR
-            ) as tmp:
-                tmp.write(content)
-                tmp_path = Path(tmp.name)
-
-            # 加载分块
-            chunks = load_single_file(str(tmp_path))
-
-            # 写入向量库
-            add_documents_to_store(chunks)
-
-            logger.info("API 上传: %s → %d 块", file.filename, len(chunks))
-            results.append(UploadResponse(
-                filename=file.filename or "unknown",
-                chunks=len(chunks),
-                status="ok",
-            ))
-
+            result = ingest_file(filename, uploaded.file.read(limit + 1), document_id)
+            results.append(UploadResponse(filename=result.filename, chunks=result.chunks,
+                                          status="ok", new_chunks=result.added,
+                                          document_id=result.document_id, outcome=result.outcome))
+        except RAGException as exc:
+            results.append(UploadResponse(filename=filename, chunks=0, status="error",
+                                          message=exc.user_msg))
         except Exception as exc:
-            logger.error("API 上传失败 '%s': %s", file.filename, exc)
-            results.append(UploadResponse(
-                filename=file.filename or "unknown",
-                chunks=0,
-                status="error",
-                message=str(exc),
-            ))
-        finally:
-            if tmp_path and tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-
+            logger.warning("导入失败: %s", type(exc).__name__)
+            results.append(UploadResponse(filename=filename, chunks=0, status="error",
+                                          message="文件未能导入。"))
     return results
 
 
-@app.post("/api/query", response_model=QueryResponse, tags=["问答"])
-@limiter.limit(config.API_RATE_LIMIT)
-async def query(
-    body: QueryRequest,
-    _auth: bool = Depends(verify_api_key),
-    request=None,
-) -> QueryResponse:
-    """RAG 问答接口。
-
-    提交学术问题，返回结构化回答（含引用来源和处理耗时）。
-
-    Args:
-        body: 问答请求体，包含 question 和可选 top_k。
-
-    Returns:
-        结构化回答结果。
-
-    Example:
-        ```bash
-        curl -X POST http://localhost:8000/api/query \\
-          -H "Authorization: Bearer your-api-key" \\
-          -H "Content-Type: application/json" \\
-          -d '{"question": "这篇论文的核心方法是什么？"}'
-        ```
-    """
-    if config.USE_RERANK and body.top_k:
-        original_top_k = config.TOP_K
-        config.TOP_K = body.top_k
-
+@app.post("/api/query", response_model=QueryResponse, dependencies=[Depends(verify_api_key)])
+@limiter.limit(_query_limit)
+def query(request: Request, response: Response, body: QueryRequest) -> QueryResponse:
     try:
-        result = generate_answer(body.question)
+        config.validate()
+    except RAGException as exc:
+        raise HTTPException(503, exc.user_msg) from None
+    result = generate_answer(body.question, top_k=body.top_k, use_rerank=body.use_rerank)
+    if result["status"] != "success":
+        response.status_code = 503
+    return QueryResponse.model_validate(result)
 
-        # 转换来源格式
-        sources = [
-            SourceItem(
-                index=s["index"],
-                source=s["source"],
-                page=s.get("page"),
-                snippet=s.get("snippet", ""),
-            )
-            for s in result.get("sources", [])
-        ]
-
-        return QueryResponse(
-            answer=result["answer"],
-            sources=sources,
-            elapsed_seconds=round(result.get("elapsed_seconds", 0), 2),
-            status=result.get("status", "success"),
-            error=result.get("error"),
-        )
-    except Exception as exc:
-        logger.error("API 问答异常: %s", exc, exc_info=True)
-        raise HTTPException(
-            status_code=500,
-            detail=f"问答处理失败: {exc}",
-        )
-
-# ---------------------------------------------------------------------------
-# 独立启动入口
-# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(
-        "src.api:app",
-        host=config.API_HOST,
-        port=config.API_PORT,
-        reload=False,
-    )
+    uvicorn.run("src.api:app", host=config.API_HOST, port=config.API_PORT, workers=1)

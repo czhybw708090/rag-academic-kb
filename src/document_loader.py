@@ -13,10 +13,14 @@
 import os
 import logging
 from typing import List, Dict, Type
+from zipfile import ZipFile
+
+from docx import Document as WordDocument
+from docx.table import Table
+from docx.text.paragraph import Paragraph
 
 from langchain_community.document_loaders import (
     PyPDFLoader,
-    Docx2txtLoader,
     TextLoader,
 )
 from langchain_community.document_loaders.base import BaseLoader
@@ -34,9 +38,29 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # 支持的文件扩展名 → (Loader 类, 是否需要 encoding 参数)
 # ---------------------------------------------------------------------------
+class WordLoader(BaseLoader):
+    def __init__(self, path: str):
+        self.path = path
+
+    def lazy_load(self):
+        # Decompressed size is distinct from the upload size of a DOCX.
+        with ZipFile(self.path) as archive:
+            parts = archive.infolist()
+            if len(parts) > 2000 or sum(part.file_size for part in parts) > 80 * 1024**2:
+                raise DocumentLoadError("Word 文档解压后过大，无法导入。")
+        word = WordDocument(self.path)
+        text = []
+        for element in word.iter_inner_content():
+            if isinstance(element, Paragraph):
+                text.append(element.text)
+            elif isinstance(element, Table):
+                text.extend(" | ".join(cell.text for cell in row.cells) for row in element.rows)
+        yield Document(page_content="\n".join(text), metadata={"source": self.path})
+
+
 LOADER_MAP: Dict[str, Type[BaseLoader]] = {
     ".pdf":  PyPDFLoader,
-    ".docx": Docx2txtLoader,
+    ".docx": WordLoader,
     ".txt":  TextLoader,
     ".md":   TextLoader,          # Markdown 本质为纯文本，使用 TextLoader 加载
 }
@@ -54,7 +78,7 @@ def _create_splitter() -> RecursiveCharacterTextSplitter:
     return RecursiveCharacterTextSplitter(
         chunk_size=config.CHUNK_SIZE,
         chunk_overlap=config.CHUNK_OVERLAP,
-        separators=["\n\n", "\n", ". ", " ", ""],
+        separators=["\n\n", "\n", "。", "！", "？", ". ", " ", ""],
     )
 
 
@@ -75,14 +99,14 @@ def _create_loader(file_path: str) -> BaseLoader:
     if ext not in LOADER_MAP:
         supported = ", ".join(LOADER_MAP.keys())
         raise UnsupportedFormatError(
-            user_msg=f"不支持的文件格式 '.{ext}'，当前支持: {supported}",
+            user_msg=f"不支持的文件格式 '{ext}'，当前支持: {supported}",
             detail=f"文件 '{file_path}' 的扩展名 '{ext}' 不在 LOADER_MAP 中。",
         )
 
     if ext == ".pdf":
         return PyPDFLoader(file_path)
     elif ext == ".docx":
-        return Docx2txtLoader(file_path)
+        return WordLoader(file_path)
     else:   # .txt / .md — 纯文本统一使用 TextLoader
         return TextLoader(file_path, encoding="utf-8")
 
@@ -144,7 +168,7 @@ def load_single_file(file_path: str) -> List[Document]:
             detail=f"路径 '{file_path}' 不是有效的文件。",
         )
 
-    logger.info("开始加载文档: %s", file_path)
+    logger.debug("开始解析文档")
 
     try:
         # 1. 创建加载器并读取原始文档
@@ -165,7 +189,7 @@ def load_single_file(file_path: str) -> List[Document]:
     except (UnsupportedFormatError, DocumentLoadError):
         raise
     except Exception as exc:
-        logger.error("加载文档失败 '%s': %s", file_path, exc, exc_info=True)
+        logger.warning("解析文档失败: %s", type(exc).__name__)
         raise DocumentLoadError(
             user_msg=f"文档加载失败: {os.path.basename(file_path)}。请检查文件是否损坏或格式是否正确。",
             detail=f"load_single_file('{file_path}') 异常: {exc}",
@@ -193,7 +217,9 @@ def load_all_documents(dir_path: str) -> List[Document]:
     logger.info("开始批量加载文档，扫描目录: %s", dir_path)
 
     # 递归遍历目录
-    for root, _dirs, files in os.walk(dir_path):
+    for root, dirs, files in os.walk(dir_path):
+        dirs.sort()
+        files.sort()
         for filename in files:
             ext = os.path.splitext(filename)[1].lower()
 
@@ -203,6 +229,8 @@ def load_all_documents(dir_path: str) -> List[Document]:
                 continue
 
             file_path = os.path.join(root, filename)
+            if os.path.islink(file_path):
+                continue
 
             try:
                 chunks = load_single_file(file_path)

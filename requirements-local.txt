@@ -1,0 +1,3 @@
+# Optional local embeddings. Select a CPU/GPU PyTorch build suitable for your host.
+-r requirements.txt
+sentence-transformers>=5,<6
