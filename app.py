@@ -20,7 +20,9 @@ st.session_state.setdefault("upload_feedback", [])
 
 try:
     config.validate(require_generation=False)
-    stats = kb_stats()
+    with st.spinner("正在检查知识库；本地 BGE 首次启动可能需要下载模型。"):
+        stats = kb_stats()
+        records = list_documents()
 except RAGException as exc:
     st.error(exc.user_msg)
     st.stop()
@@ -36,7 +38,6 @@ with st.sidebar:
     cols[1].metric("文本块", stats["chunks"])
     st.caption(f"支持 PDF / DOCX / TXT / Markdown。单文件上限 {config.MAX_FILE_MB} MiB，"
                f"每批最多 {config.MAX_BATCH_FILES} 个。")
-    records = list_documents()
     choices = {row["id"]: f'{row["filename"]} · {row["id"][:8]}' for row in records}
     update_id = st.selectbox("更新已有文档（可选）", options=[None, *choices],
                              format_func=lambda value: choices[value] if value else "新增 / 去重")
@@ -114,7 +115,8 @@ for entry in records:
         show_result(entry["result"])
 
 if not config.generation_key:
-    st.warning(f"请先在项目根目录的 .env 配置 {config.generation_key_name}，再启动问答。")
+    st.warning(f"未配置 {config.generation_key_name}，现在可以导入文档，但不能问答。"
+               "请在项目根目录创建或编辑 .env 并重启；Docker 请重新执行 docker compose up -d。")
 else:
     st.caption("生成回答时，相关文本片段和保留的历史会发送到你配置的模型提供商。")
     prompt = st.chat_input("请输入学术问题", key="chat_input", max_chars=5000)

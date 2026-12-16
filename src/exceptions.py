@@ -66,6 +66,10 @@ class VectorStoreError(RAGException):
     """
 
 
+class IndexIncompleteError(VectorStoreError):
+    """The catalog and vector data cannot jointly serve the active documents."""
+
+
 class EmbeddingError(VectorStoreError):
     """嵌入模型调用异常。
 

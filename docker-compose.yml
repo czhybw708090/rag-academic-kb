@@ -3,16 +3,19 @@ services:
     build:
       context: .
       args:
-        INSTALL_LOCAL_EMBEDDING: "${INSTALL_LOCAL_EMBEDDING:-0}"
+        INSTALL_LOCAL_EMBEDDING: "${INSTALL_LOCAL_EMBEDDING:-1}"
     ports:
       - "127.0.0.1:8501:8501"
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       CHROMA_PERSIST_DIR: /app/data/chroma_v2
       ANONYMIZED_TELEMETRY: "False"
     volumes:
       - rag-index:/app/data/chroma_v2
+      - rag-model-cache:/home/rag/.cache/huggingface
     restart: unless-stopped
 volumes:
   rag-index:
+  rag-model-cache:

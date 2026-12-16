@@ -130,7 +130,11 @@ def health_check(request: Request, response: Response) -> HealthResponse:
     try:
         config.validate(require_generation=False)
         stats = kb_stats(probe=True)
-    except Exception:
+    except RAGException as exc:
+        response.status_code = 503
+        return HealthResponse(status="unavailable", error=exc.user_msg, **health)
+    except Exception as exc:
+        logger.warning("知识库就绪检查失败：%s", type(exc).__name__)
         response.status_code = 503
         return HealthResponse(status="unavailable", error="知识库或配置不可用。", **health)
     return HealthResponse(status="healthy", kb_documents=stats["documents"],

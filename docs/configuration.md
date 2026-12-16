@@ -19,3 +19,10 @@
 `deepseek-chat` 和 `deepseek-reasoner` 已从 DeepSeek 官方接口退役。升级已有配置时，在本机的 `.env` 把 `DEEPSEEK_MODEL` 改为 `deepseek-flash` 并重启；不会自动修改已有 `.env`，也不替换非官方服务器上的同名模型。配置真实密钥时只在本机设置，不提交 Git 或发送给他人。[官方公告](https://api-docs.deepseek.com/news/news260424/) · [当前模型](https://api-docs.deepseek.com/quick_start/pricing/)
 
 OpenAI 的 `gpt-4o-mini` 已弃用，官方计划于 2027 年 1 月 14 日下线；迁移前请明确设置账户支持的 `OPENAI_MODEL`，并单独验证请求与用量。新版不自动替你切换付费模型。[官方退役清单](https://developers.openai.com/api/docs/deprecations)
+
+
+## 启动和恢复提示
+
+Docker 和一键脚本默认安装本地 BGE 依赖；只有明确选择 OpenAI 嵌入时才应使用较小的依赖组。首次加载本地模型只需公开权重，不需要生成模型密钥；本地模型未加载会显示安装、联网或离线权重路径的操作提示。Docker 网页探活与 API 的知识库就绪检查含义不同。
+
+索引是整个目录，不是单独的 SQLite 文件。停止运行后对目录做一致快照，并恢复到独立目录或卷，保留原始资料及旧索引。就绪检查核对目录清单所指向的活动版本分块，不把失败写入留下的非活动版本算成有效数据。残缺副本不能继续运行；请恢复完整快照，或使用原文档重建到新目录。

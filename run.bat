@@ -9,7 +9,7 @@ if not exist ".env" (
 if not exist ".venv\Scripts\python.exe" (
   py -3.12 -m venv .venv
   if errorlevel 1 exit /b 1
-  .venv\Scripts\python.exe -m pip install -r requirements.txt
+  .venv\Scripts\python.exe -m pip install -r requirements-local.txt
   if errorlevel 1 exit /b 1
 )
 .venv\Scripts\python.exe -m streamlit run app.py --server.headless=true

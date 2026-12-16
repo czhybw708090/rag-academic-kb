@@ -311,3 +311,137 @@ def test_deepseek_default_and_retired_names(offline, monkeypatch):
     monkeypatch.setattr(rag_engine, "_llm", None)
     rag_engine._get_llm()
     assert selected == {"model": "deepseek-flash", "url": "https://api.deepseek.com"}
+
+
+def test_unconfigured_generation_still_allows_local_ingest(offline, monkeypatch):
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "")
+    app = AppTest.from_file(str(config.PROJECT_ROOT / "app.py"), default_timeout=20).run()
+    assert not app.exception and not app.error
+    assert not app.chat_input
+    assert any("DEEPSEEK_API_KEY" in item.value and "可以导入" in item.value for item in app.warning)
+    app.get("file_uploader")[0].upload("no-generation.txt", b"pear local only", "text/plain").run()
+    next(b for b in app.button if b.label == "导入知识库").click().run()
+    assert {m.label: m.value for m in app.metric}["文档数"] == "1"
+    with TestClient(api.app) as client:
+        response = client.get("/health")
+        assert response.status_code == 200 and not response.json()["generation_configured"]
+
+
+def test_missing_local_embedding_dependency_has_actionable_help(offline, monkeypatch, tmp_path):
+    finder = vector_store.importlib.util.find_spec
+    monkeypatch.setattr(vector_store.importlib.util, "find_spec",
+                        lambda name, *a, **k: None if name == "sentence_transformers" else finder(name, *a, **k))
+    monkeypatch.setattr(vector_store, "_embeddings", None)
+    app = AppTest.from_file(str(config.PROJECT_ROOT / "app.py"), default_timeout=20).run()
+    assert not app.exception
+    assert any("requirements-local.txt" in item.value and "INSTALL_LOCAL_EMBEDDING=1" in item.value
+               for item in app.error)
+    with TestClient(api.app) as client:
+        response = client.get("/health")
+        assert response.status_code == 503
+        assert "sentence-transformers" in response.json()["error"]
+    assert not (tmp_path / "vector").exists()
+
+
+def test_unavailable_bge_weights_have_actionable_help(offline, monkeypatch, tmp_path):
+    finder = vector_store.importlib.util.find_spec
+    monkeypatch.setattr(vector_store.importlib.util, "find_spec",
+                        lambda name, *a, **k: object() if name == "sentence_transformers" else finder(name, *a, **k))
+    monkeypatch.setattr(vector_store, "_embeddings", None)
+
+    def model_not_cached(**kwargs):
+        raise OSError("Temporary test model is not cached")
+
+    monkeypatch.setattr(vector_store, "HuggingFaceEmbeddings", model_not_cached)
+    app = AppTest.from_file(str(config.PROJECT_ROOT / "app.py"), default_timeout=20).run()
+    assert not app.exception
+    assert any("LOCAL_EMBEDDING_MODEL" in item.value and "首次需要下载" in item.value for item in app.error)
+    assert not (tmp_path / "vector").exists()
+
+
+def _open_backup(monkeypatch, path):
+    monkeypatch.setattr(config, "CHROMA_PERSIST_DIR", str(path))
+    monkeypatch.setattr(vector_store, "_store", None)
+
+
+def test_full_index_copy_restores_only_active_version(offline, tmp_path, monkeypatch):
+    from shutil import copytree
+    original = tmp_path / "vector"
+    restored = tmp_path / "complete-backup"
+    first = vector_store.ingest_file("study.txt", b"pear old")
+    vector_store.ingest_file("study.txt", b"apple updated", first.document_id)
+    copytree(original, restored)
+    _open_backup(monkeypatch, restored)
+    with TestClient(api.app) as client:
+        health = client.get("/health")
+        assert health.status_code == 200, health.text
+        assert health.json()["kb_documents"] == health.json()["kb_chunks"] == 1
+        query = client.post("/api/query", json={"question": "apple"})
+        assert query.status_code == 200
+        assert query.json()["sources"][0]["snippet"] == "apple updated"
+    assert vector_store.init_vector_store()._collection.count() == 2  # old + active
+
+
+@pytest.mark.parametrize("part", ["catalog", "chroma", "mixed", "segments"])
+def test_partial_index_restore_fails_closed(offline, tmp_path, monkeypatch, part):
+    from shutil import copy2, copytree
+    original = tmp_path / "vector"
+    old = tmp_path / "before-update"
+    broken = tmp_path / "partial-backup"
+    first = vector_store.ingest_file("study.txt", b"pear initial")
+    copytree(original, old)
+    vector_store.ingest_file("study.txt", b"apple updated", first.document_id)
+    if part == "mixed":
+        copytree(old, broken)
+        copy2(original / vector_store._manifest_name, broken / vector_store._manifest_name)
+        # Both backup halves report one live document, but only the older
+        # Chroma half has vectors and none belong to the catalog's active version.
+    elif part == "segments":
+        broken.mkdir()
+        (broken / "partial-vector-segment").mkdir()
+    else:
+        broken.mkdir()
+        filename = vector_store._manifest_name if part == "catalog" else vector_store._chroma_name
+        copy2(original / filename, broken / filename)
+    files_before = {p.name for p in broken.iterdir()}
+    _open_backup(monkeypatch, broken)
+    with TestClient(api.app) as client:
+        health = client.get("/health")
+        assert health.status_code == 503, health.text
+        assert health.json()["status"] == "unavailable"
+        assert "恢复整个索引目录" in health.json()["error"]
+        reply = client.post("/api/query", json={"question": "apple"})
+        assert reply.status_code == 503
+        assert "索引不完整" in reply.json()["error"]
+        assert not rag_engine._llm.payloads
+        assert upload(client, "other.txt", b"new file")["status"] == "error"
+    app = AppTest.from_file(str(config.PROJECT_ROOT / "app.py"), default_timeout=20).run()
+    assert not app.exception and not app.get("file_uploader")
+    assert any("索引不完整" in item.value for item in app.error)
+    assert files_before == {p.name for p in broken.iterdir()}
+
+
+def test_readiness_with_later_index_error_does_not_leave_cached_store(offline, monkeypatch):
+    vector_store.ingest_file("study.txt", b"apple")
+    store = vector_store.init_vector_store()
+
+    def no_vectors(*args, **kwargs):
+        return {"ids": [], "embeddings": None, "metadatas": None}
+
+    # Simulate the storage adapter reporting a failed read without changing
+    # either database file. The next request must reopen and recheck the store.
+    monkeypatch.setattr(store, "get", no_vectors)
+    with TestClient(api.app) as client:
+        assert client.get("/health").status_code == 503
+        assert vector_store._store is None
+        assert client.get("/health").status_code == 200
+
+
+def test_active_catalog_with_no_search_results_is_not_no_evidence(offline, monkeypatch):
+    vector_store.ingest_file("study.txt", b"apple")
+    monkeypatch.setattr(vector_store.init_vector_store(), "similarity_search", lambda *a, **k: [])
+    with TestClient(api.app) as client:
+        response = client.post("/api/query", json={"question": "apple"})
+        assert response.status_code == 503
+        assert "索引不完整" in response.json()["error"]
+        assert not rag_engine._llm.payloads
