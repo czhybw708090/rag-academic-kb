@@ -270,6 +270,20 @@ def prioritize_typed_evidence(docs, query, scope):
     return head+[d for d in docs if all(d is not h for h in head)]
 
 
+
+_SETUP = re.compile(r"\b(?:using|with|under|via)\s+(?:(?:a|an|the)\s+)?"
+                    r"(?P<label>[A-Za-z0-9][A-Za-z0-9/-]*(?:\s+[A-Za-z0-9][A-Za-z0-9/-]*){0,3}?)"
+                    r"\s+(?:retriever|optimizer|kernel)\b",re.I)
+
+
+def _named_setups(query):
+    from src.hybrid import alias_key
+    generic = {"same","specified","original","default","different","that","this","trained","the","its"}
+    for m in _SETUP.finditer(query):
+        label = alias_key(m["label"])
+        if label and not set(label.split()) <= generic:
+            yield label
+
 def _evidence_has_required_shape(query, excerpt, src, scope):
     """Match observable metrics/qualifiers, not general semantic truth."""
     from src.hybrid import alias_key
@@ -280,6 +294,10 @@ def _evidence_has_required_shape(query, excerpt, src, scope):
     if mode and not evidence_focus(query, excerpt, mode):
         return False
     supporting = alias_key(src.get("_context") or excerpt)
+    shown = alias_key(excerpt)
+    # A generic metric number is not evidence for a specifically named setup.
+    if any(not re.search(r"(?<!\w)"+re.escape(label)+r"(?!\w)",shown) for label in _named_setups(query)):
+        return False
     # Named exact identifiers may sit on the header or adjoining source lines,
     # but not in an unrelated document or an earlier chat response.
     for phrase in _required_abbreviations(query, scope):

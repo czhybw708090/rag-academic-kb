@@ -84,3 +84,35 @@ def test_cross_two_named_verified_dates_or_refuse_and_never_fill_missing_source(
     assert {s["document_id"] for s,q in validate_quotes(raw,[a,b],query,scope=scope)}=={"a","b"}
     assert not validate_quotes(raw,[a,wrong],query,scope=scope)
     assert not complete_specific_evidence(query,[a],scope,[(a,a["_context"])])
+
+def test_different_metric_under_same_parent_heading_never_returns_neighbor():
+    multi = "\n".join((
+        "Table 3: benchmark scores",
+        "Method                            Dataset A                 Dataset B",
+        "                           EM           F1              EM           F1",
+        "Baseline                  16.0         18.0            27.0         31.0",
+        "Enhanced                  21.0         23.0            37.0         41.0",
+    ))
+    f1 = match_grid('What is the Dataset B F1 score for "Enhanced" in Table 3?',multi)
+    assert f1 and f1.value=="41.0" and len(f1.quotes)==3
+    em = match_grid('What is the Dataset B exact-match score for "Enhanced" in Table 3?',multi)
+    assert em and em.value=="37.0"
+    assert not match_grid('What is the Dataset B score for "Enhanced" in Table 3?',multi)
+
+
+def test_table_row_with_punctuation_still_literal():
+    printed=GRID.replace("Baseline","Baseline et al. (2022)")
+    doc=Document(page_content=printed,metadata={"source":"Method.pdf","page":6,"evidence_kind":"pdf_table_grid"})
+    _,src=_build_context([doc])
+    result=_response("",src,0,
+       'What is the Recall score for "Baseline" in Table 2?')
+    assert result["citation_status"]=="cited" and result["answer"].startswith("按表头和行核对的原文数值：36.0")
+
+
+def test_a_named_qualifier_cannot_be_substituted_by_a_generic_score():
+    q="What accuracy was achieved using a wavefront-distance retriever?"
+    unrelated=item("We achieve an accuracy of 91%.", "a",1)
+    actual=item("Using a wavefront-distance retriever yields an accuracy of 81%.", "a",1)
+    payload = lambda d:json.dumps({"evidence":[{"source":1,"quote":d["_context"]}]})
+    assert not validate_quotes(payload(unrelated),[unrelated],q)
+    assert validate_quotes(payload(actual),[actual],q)

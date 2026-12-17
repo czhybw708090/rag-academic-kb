@@ -147,6 +147,13 @@ def _build_context(docs: List[Document]) -> Tuple[str, List[Dict[str, Any]]]:
             f"内容: {content}\n"
         )
 
+        quotes = quote_candidates(content, is_pdf=page is not None and
+                                  meta.get("evidence_kind") not in {"pdf_table", "pdf_table_grid"})
+        if meta.get("evidence_kind") == "pdf_table_grid":
+            # A table row is already a literal unit; periods in "et al." or
+            # abbreviated cell names are not sentence boundaries in a row.
+            quotes |= frozenset(" ".join(line.split()) for line in content.splitlines()
+                                if 3<=len(line.strip())<=800 and line.strip())
         sources_meta.append({
             "index": i,
             "source": source_name,
@@ -154,7 +161,7 @@ def _build_context(docs: List[Document]) -> Tuple[str, List[Dict[str, Any]]]:
             "snippet": snippet,
             "document_id": meta.get("document_id"),
             "rerank_score": rerank_score,
-            "_quotes": quote_candidates(content, is_pdf=page is not None and meta.get("evidence_kind") not in {"pdf_table", "pdf_table_grid"}),
+            "_quotes": quotes,
             "_table": meta.get("evidence_kind") in {"pdf_table", "pdf_table_grid"},
             "_grid": meta.get("evidence_kind") == "pdf_table_grid",
             "_context": content,
@@ -253,7 +260,7 @@ def _response(raw, sources_meta, started_at, retrieval_query, scope=None):
             _,src,match = matches[0]
             value = match.value
             picks = [(src,q) for q in match.quotes if q in src["_quotes"]]
-            if len(picks)!=2:
+            if len(picks)!=len(match.quotes):
                 picks = []
         else:
             picks = []

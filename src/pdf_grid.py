@@ -15,7 +15,7 @@ _VALUE = re.compile(r"(?:[+\-−]?\d[\d,.]*(?:\s*(?:[%kmbKMB]))?|[-–—])")
 _METRIC = re.compile(r"\b(?:score|rate|accuracy|recall|precision|percentage|value|count|number|how many|how much|"
                      r"exact[- ]match|F1|BLEU|ROUGE)\b|得分|分数|准确率|数值|多少|命中率", re.I)
 _EXACT_METRIC = {
-    "exact match": r"\bexact match\b|\bem\b",
+    "exact match": r"\b(?:exact match|em)\b",
     "precision": r"\bprecision\b",
     "recall": r"\brecall\b",
     "f1": r"\bf1\b",
@@ -146,12 +146,42 @@ def _row_keywords(query, row, row_values, header):
     return len(hits) + 2*sum(words[t]>=2 for t in hits)
 
 
+
+def _layered_column(proposals, metric_rows, requested):
+    """Align a requested metric to a *separate* grouping header conservatively.
+
+    A heading that spans several metric columns cannot itself decide a value.
+    When two candidates under that heading report the same metric, abstain.
+    """
+    if len(metric_rows)!=1 or len(requested)!=1:
+        return None
+    metric_header, metric_cells = metric_rows[0]
+    pattern = _EXACT_METRIC[requested[0]]
+    matching = [(i,pos) for i,(name,pos) in enumerate(metric_cells) if re.fullmatch(pattern,alias_key(name))]
+    if not matching:
+        return None
+    candidates = []
+    for (group,x),(confidence,header) in proposals.items():
+        if header==metric_header:
+            continue
+        groups = [(name,at) for name,at in _cells(header) if alias_key(name) not in {"model","name","type","method"}]
+        if len(groups)<2:
+            continue
+        gaps = [b[1]-a[1] for a,b in zip(metric_cells,metric_cells[1:])]
+        tolerance = sorted(gaps)[len(gaps)//2]
+        for slot,pos in matching:
+            distances = sorted((abs(at-pos),name) for name,at in groups)
+            if (distances[0][1]==group and distances[0][0]<=tolerance
+                    and distances[1][0]-distances[0][0]>=3):
+                candidates.append((confidence,header,metric_header,slot))
+    return candidates[0] if len(set(candidates))==1 else None
+
 def match_grid(query, contents):
     """Return one uniquely matched printed column and row, never a guess."""
     canonical, printed = alias_key(query), alias_key(contents)
-    for metric, pattern in _EXACT_METRIC.items():
-        if re.search(r"(?<!\w)" + metric + r"(?!\w)",canonical) and not re.search(pattern,printed):
-            return None
+    requested = [metric for metric,pattern in _EXACT_METRIC.items() if re.search(pattern,canonical)]
+    if len(requested)>1 or any(not re.search(_EXACT_METRIC[metric],printed) for metric in requested):
+        return None
     lines = contents.splitlines()
     cap = [line for line in lines if _CAPTION.match(line)]
     if not cap or not any(_CAPTION.match(line)[1].casefold()==table_name(query) for line in cap):
@@ -179,6 +209,16 @@ def match_grid(query, contents):
     if len(common)>1 and common[0][1]==common[1][1]:
         return None
     width = common[0][0]
+    head_lines = [line for line in lines[:first] if not _CAPTION.match(line)]
+    metric_rows = []
+    for line in head_lines:
+        cells = _cells(line)
+        if len(cells)==width and all(any(re.fullmatch(pattern,alias_key(val))
+                                        for pattern in _EXACT_METRIC.values()) for val,_ in cells):
+            metric_rows.append((line,cells))
+    layered = _layered_column(proposed_cols,metric_rows,requested)
+    if metric_rows and layered is None:
+        return None
     aligned = []
     for (column,pos),(confidence,header) in proposed_cols.items():
         fits = []
@@ -195,9 +235,13 @@ def match_grid(query, contents):
         if fits and not (len(fits)>1 and fits[0][:2]==fits[1][:2] and fits[0][2]!=fits[1][2]):
             aligned.append((confidence,column,header,fits[0][2]))
     aligned.sort(reverse=True)
-    if not aligned or (len(aligned)>1 and aligned[0][0]==aligned[1][0]):
+    if layered:
+        confidence,header,metric_header,slot = layered
+    elif (aligned and (len(aligned)==1 or aligned[0][0]>aligned[1][0])):
+        confidence, _, header, slot = aligned[0]
+        metric_header = ""
+    else:
         return None
-    confidence, _, header, slot = aligned[0]
     candidates = []
     for _, row, values in ranked_rows:
         score = _row_keywords(query,row,values,header)
@@ -210,4 +254,5 @@ def match_grid(query, contents):
     score,numeric,row = candidates[0]
     if not re.search(r"\d",numeric):
         return None
-    return TableMatch(score,numeric,(" ".join(header.split()), " ".join(row.split())))
+    return TableMatch(score,numeric,tuple(" ".join(line.split())
+                                         for line in (header,metric_header,row) if line))
