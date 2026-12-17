@@ -9,12 +9,12 @@
 | Chroma | 新索引默认 `./data/chroma_v2`；变更嵌入模型或分块设置必须建新索引。文件系统目录由一个运行中的 UI 或 API 进程使用 |
 | 分块 | `CHUNK_SIZE=1000`，`CHUNK_OVERLAP=200`，重叠必须小于块大小 |
 | 检索 | `TOP_K=4`（1–20），`RERANK_PREFETCH_K=20`。`USE_RERANK=false`，可另装 `requirements-rerank.txt`；没有可用模型时回到粗排 |
-| 记忆 | `MEMORY_WINDOW=6`（0–20），0 不发送历史。API 默认单轮；网页每个会话独立 |
+| 记忆 | `MEMORY_WINDOW=6`（0–20），0 不使用历史。网页仅对明显依赖前文的追问取同会话窗口内最近主题，API 默认单轮 |
 | API | `API_KEY` 可用于可信本地客户端。默认监听回环地址，`API_PORT=8000`，`API_RATE_LIMIT=30/minute` 为问答限额，上传和健康查询各 10/minute |
 | 上传 | `MAX_FILE_MB=20`、`MAX_BATCH_FILES=10` 为应用限制。Streamlit 还有 `.streamlit/config.toml` 中的服务器限制；提高限额需同时检查代理和服务器内存 |
 | 日志 | `LOG_LEVEL=INFO`，使用进程标准日志，不输出问题正文或密钥；原有日志不更动 |
 
-本地嵌入不等于全程离线。问答会向配置的远端模型提供商发送提问、检索片段和保留的历史；请使用有权处理的文档。默认不做跨站开放，API Bearer Token 也不构成完整的多人知识库隔离。
+本地嵌入不等于全程离线。问答会向配置的远端模型提供商发送提问、检索片段和相关的前序用户问题；请使用有权处理的文档。默认不做跨站开放，API Bearer Token 也不构成完整的多人知识库隔离。
 
 `deepseek-chat` 和 `deepseek-reasoner` 已从 DeepSeek 官方接口退役。升级已有配置时，在本机的 `.env` 把 `DEEPSEEK_MODEL` 改为 `deepseek-flash` 并重启；不会自动修改已有 `.env`，也不替换非官方服务器上的同名模型。配置真实密钥时只在本机设置，不提交 Git 或发送给他人。[官方公告](https://api-docs.deepseek.com/news/news260424/) · [当前模型](https://api-docs.deepseek.com/quick_start/pricing/)
 

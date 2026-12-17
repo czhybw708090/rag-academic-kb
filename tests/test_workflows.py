@@ -2,6 +2,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 import io
+import json
+import re
 import socket
 
 from docx import Document as Word
@@ -27,16 +29,27 @@ class LocalEmbeddings(Embeddings):
 class LocalLLM:
     def __init__(self):
         self.payloads = []
-        self.reply = "The answer is apple. [来源1]"
+        self.reply = None
+        self.pick_count = 1
+
+    def _output(self, messages):
+        self.payloads.append(messages)
+        if self.reply is not None:
+            return self.reply
+        context = messages[-1].content.split("## 参考资料\n\n", 1)[-1].split("## 用户问题", 1)[0]
+        selections = [
+            {"source": int(number), "quote": quote}
+            for number, quote in re.findall(r"\[来源(\d+)\] 文件:[^\n]+\n内容: ([^\n]+)", context)
+        ]
+        return json.dumps({"evidence": selections[:self.pick_count]}, ensure_ascii=False)
 
     def invoke(self, messages):
-        self.payloads.append(messages)
-        return SimpleNamespace(content=self.reply)
+        return SimpleNamespace(content=self._output(messages))
 
     def stream(self, messages):
-        self.payloads.append(messages)
-        yield SimpleNamespace(content=self.reply[:8])
-        yield SimpleNamespace(content=self.reply[8:])
+        text = self._output(messages)
+        yield SimpleNamespace(content=text[:8])
+        yield SimpleNamespace(content=text[8:])
 
 
 @pytest.fixture()
@@ -103,7 +116,7 @@ def test_real_api_routes_round_trip(offline, sample_files):
         assert answer.status_code == 200, answer.text
         assert answer.json()["sources"][0]["source"] == "paper.pdf"
         assert answer.json()["sources"][0]["page"] == 2
-        rag_engine._llm.reply = "Word table [来源1]"
+        rag_engine._llm.reply = '{"evidence":[]}'
         word = client.post("/api/query", json={"question": "apple", "top_k": 4})
         assert word.status_code == 200
         assert vector_store.similarity_search("apple")[0].metadata.get("doc_hash")
@@ -179,8 +192,10 @@ def _consume(gen):
             return "".join(pieces), stop.value
 
 
-@pytest.mark.parametrize("reply, count", [("无相关证据", 0), ("[来源99]", 0), ("[3]", 0),
-                                         ("可以核对 [来源1]", 1)])
+@pytest.mark.parametrize("reply, count", [
+    ("无相关证据", 0), ("[来源99]", 0), ("[3]", 0),
+    ('{"evidence":[{"source":1,"quote":"apple"}]}', 1),
+])
 def test_stream_and_nonstream_citations_match(offline, reply, count):
     vector_store.ingest_file("paper.txt", b"apple")
     rag_engine._llm.reply = reply
@@ -193,7 +208,7 @@ def test_stream_and_nonstream_citations_match(offline, reply, count):
 def test_api_top_k_is_per_request(offline):
     for i in range(5):
         vector_store.ingest_file(f"{i}.txt", f"apple {i}".encode())
-    rag_engine._llm.reply = "[来源1] [来源2] [来源3] [来源4] [来源5]"
+    rag_engine._llm.pick_count = 4
     with TestClient(api.app) as client:
         for k, rerank, expected in [(1, False, 1), (2, True, 2), (None, False, 4)]:
             answer = client.post("/api/query", json={"question": "apple", "top_k": k,
@@ -222,15 +237,23 @@ def test_streamlit_upload_and_eight_turns(offline, sample_files):
     assert {m.label: m.value for m in app.metric}["文档数"] == "4"
     llm = rag_engine._llm
     turns = []
-    for i in range(8):
-        app.chat_input[0].set_value(f"apple apple apple {i}").run()
+    queries = ["apple apple apple", "How long is it stored?", "How long is it stored?",
+               "How long is it stored?", "apple apple apple", "How long is it stored?",
+               "How long is it stored?", "How long is it stored?"]
+    for question in queries:
+        app.chat_input[0].set_value(question).run()
         assert not app.exception
-        turns.append((len(llm.payloads[-1]) - 2) // 2)
-    assert turns == [0, 1, 2, 3, 4, 5, 6, 6]
+        context = llm.payloads[-1][-1].content.split("## 参考资料")[0]
+        turns.append(context.count("\n- "))
+    assert turns == [0, 1, 2, 3, 0, 1, 2, 3]
     assert "第 2 页" in " ".join(x.value for x in app.text)
     app.slider(key="memory_window").set_value(0).run()
     app.chat_input[0].set_value("apple pear").run()
-    assert len(llm.payloads[-1]) == 2
+    assert "前序问题" not in llm.payloads[-1][-1].content
+    n = len(llm.payloads)
+    app.chat_input[0].set_value("How long is it stored?").run()
+    assert len(llm.payloads) == n
+    assert any("这句追问缺少明确的对象" in item.value for item in app.text)
 
     app.slider(key="top_k").set_value(1).run()
     second = AppTest.from_file(str(config.PROJECT_ROOT / "app.py"), default_timeout=20).run()
@@ -246,7 +269,8 @@ def test_word_error_persists_and_no_citations_are_labelled(offline):
     rag_engine._llm.reply = "无可靠依据"
     app.chat_input[0].set_value("apple").run()
     assert not app.expander
-    assert any("没有有效" in w.value for w in app.warning)
+    assert any("未找到能直接回答问题" in w.value for w in app.text)
+    assert all("无可靠依据" not in w.value for w in app.text)
 
 
 def test_openai_config_is_not_deepseek_model(offline, monkeypatch):
@@ -445,3 +469,80 @@ def test_active_catalog_with_no_search_results_is_not_no_evidence(offline, monke
         assert response.status_code == 503
         assert "索引不完整" in response.json()["error"]
         assert not rag_engine._llm.payloads
+
+def test_exact_case_wrong_duration_never_displayed_in_api_or_stream(offline):
+    vector_store.ingest_file("records.txt", "蓝鲸声学记录保存期限是137天。".encode())
+    good_quote = "蓝鲸声学记录保存期限是137天。"
+    wrong_quote = "蓝鲸声学记录保存期限是999天。"
+    question = "蓝鲸声学记录保存多少天？"
+    for pick in [wrong_quote, good_quote]:
+        rag_engine._llm.reply = json.dumps({"evidence": [{"source": 1, "quote": pick}]})
+        direct_text, streamed = _consume(rag_engine.stream_answer(question))
+        with TestClient(api.app) as client:
+            response = client.post("/api/query", json={"question": question})
+        body = response.json()
+        assert response.status_code == 200 and body["sources"] == streamed["sources"]
+        assert direct_text == streamed["answer"] == body["answer"]
+        assert "999" not in direct_text and '{"evidence"' not in direct_text
+        if pick == wrong_quote:
+            assert body["citation_status"] == "no_evidence" and not body["sources"]
+        else:
+            assert good_quote in direct_text and body["citation_status"] == "cited"
+            assert body["sources"][0]["snippet"] == good_quote
+    # The exact old misbehaviour: unsupported free prose with a valid source number.
+    rag_engine._llm.reply = wrong_quote + " [来源1]"
+    text, result = _consume(rag_engine.stream_answer(question))
+    assert "999" not in text and result["sources"] == []
+
+
+def test_wrong_or_partial_excerpt_is_not_shown(offline):
+    vector_store.ingest_file("records.txt", "蓝鲸声学记录的期限不是137天，而是38天。".encode())
+    actual = "蓝鲸声学记录的期限不是137天，而是38天。"
+    rag_engine._llm.reply = json.dumps({"evidence": [
+        {"source": 1, "quote": "137天"},
+        {"source": 2, "quote": actual},
+        {"source": True, "quote": actual},
+        {"source": 1, "quote": actual},
+    ]})
+    text, result = _consume(rag_engine.stream_answer("蓝鲸声学记录的期限是多久？"))
+    assert text.count("[来源1]") == 1 and "[来源2]" not in text
+    assert result["sources"][0]["snippet"] == actual
+
+
+def test_off_topic_exact_excerpt_can_be_refused(offline):
+    vector_store.ingest_file("records.txt", "蓝鲸声学记录保存期限是137天。".encode())
+    rag_engine._llm.reply = json.dumps({"evidence": [
+        {"source": 1, "quote": "蓝鲸声学记录保存期限是137天。"},
+    ]})
+    got = rag_engine.generate_answer("爱尔兰商法考试有几道题？")
+    assert got["citation_status"] == "no_evidence" and not got["sources"]
+
+
+def test_retrieval_uses_relevant_session_only_and_no_unanchored_guess(offline, monkeypatch):
+    docs = [Document(page_content="Blue whale records keep for 137 days.",
+                     metadata={"source": "blues.txt"})]
+    observed = []
+    def capture(query, top_k):
+        observed.append(query)
+        return docs
+    monkeypatch.setattr(vector_store, "similarity_search", capture)
+    rag_engine._llm.reply = json.dumps({"evidence": [
+        {"source": 1, "quote": "Blue whale records keep for 137 days."},
+    ]})
+    prior = [
+        ("Where do sunflowers grow?", "On a sunny site."),
+        ("Are blue whale records archived?", "They are. An old answer is not evidence."),
+    ]
+    linked = rag_engine.generate_answer("How long are they stored?", prior)
+    assert linked["citation_status"] == "cited"
+    assert observed[-1] == "Are blue whale records archived?\nHow long are they stored?"
+    messages = rag_engine._llm.payloads[-1][-1].content
+    assert "sunflowers" not in messages and "An old answer" not in messages
+    rag_engine.generate_answer("How do orchids reproduce?", prior)
+    assert observed[-1] == "How do orchids reproduce?"
+    assert "blue whale records archived" not in rag_engine._llm.payloads[-1][-1].content
+    for history, window in [(None, 6), (prior, 0), ([prior[1], ("Why?", "")], 1)]:
+        n = len(observed)
+        got = rag_engine.generate_answer("How long are they stored?", history, memory_window=window)
+        assert not got["sources"] and "缺少明确的对象" in got["answer"]
+        assert len(observed) == n

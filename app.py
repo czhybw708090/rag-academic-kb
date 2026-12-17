@@ -103,8 +103,8 @@ def show_result(result):
                          if src.get("rerank_score") is not None else "")
                 st.text(f'[来源{src["index"]}] {src["source"]}{page}{score}')
                 st.text(src["snippet"])
-    elif result.get("citation_status") == "uncited":
-        st.warning("这条回答没有有效的知识库引用，请核对后使用。")
+    elif result.get("citation_status") == "no_evidence":
+        st.caption("未显示未经核验的模型内容。")
 
 
 records = st.session_state.messages
@@ -118,7 +118,7 @@ if not config.generation_key:
     st.warning(f"未配置 {config.generation_key_name}，现在可以导入文档，但不能问答。"
                "请在项目根目录创建或编辑 .env 并重启；Docker 请重新执行 docker compose up -d。")
 else:
-    st.caption("生成回答时，相关文本片段和保留的历史会发送到你配置的模型提供商。")
+    st.caption("核对摘录时，候选文本和相关的前序问题会发送到你配置的模型提供商。")
     prompt = st.chat_input("请输入学术问题", key="chat_input", max_chars=5000)
     if prompt and prompt.strip():
         question = prompt.strip()
@@ -130,14 +130,13 @@ else:
             st.text(question)
         with st.chat_message("assistant"):
             placeholder = st.empty()
-            parts = []
+            placeholder.text("正在查找并核对原文…")
             gen = stream_answer(question, history, top_k=top_k, use_rerank=use_rerank,
                                 memory_window=window)
             try:
                 while True:
                     try:
-                        parts.append(next(gen))
-                        placeholder.text("".join(parts) + "▌")
+                        placeholder.text(next(gen))
                     except StopIteration as stop:
                         result = stop.value
                         break

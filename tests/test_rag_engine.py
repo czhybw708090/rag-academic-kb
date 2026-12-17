@@ -217,12 +217,12 @@ class TestSystemPrompt:
     def test_prompt_contains_keywords(self) -> None:
         """提示词包含关键规范和结构要求。"""
         from src.rag_engine import SYSTEM_PROMPT
-        assert "学术研究助手" in SYSTEM_PROMPT
+        assert "资料摘录助手" in SYSTEM_PROMPT
         assert "核心规则" in SYSTEM_PROMPT
         assert "来源引用" in SYSTEM_PROMPT
         assert "输出格式要求" in SYSTEM_PROMPT
-        assert "核心结论" in SYSTEM_PROMPT
-        assert "详细阐述" in SYSTEM_PROMPT
+        assert '"evidence"' in SYSTEM_PROMPT
+        assert "不推测、不改写" in SYSTEM_PROMPT
 
     def test_prompt_has_no_empty_variables(self) -> None:
         """提示词中不含未填充的变量占位符。"""
