@@ -15,6 +15,7 @@ _FOLLOWUP_ZH_SHORT = re.compile(
 _FOLLOWUP_EN = re.compile(
     r"^(?:(?:and|so)\s+)?(?:(?:what|how) about (?:it|them|that)\b|"
     r"(?:what|when|where|why|which|how(?:\s+(?:long|much|many|often))?)\s+"
+    r"(?:(?:model parameters|parameters|training examples|examples|tokens|passages|documents|days)\s+)?"
     r"(?:does|did|do|is|was|were|are|can|could|will|would|should|has|have)\s+"
     r"(?:it|they|that|those)\b)",
     re.IGNORECASE,
@@ -95,7 +96,76 @@ def _shares_topic(query_terms, quote: str) -> bool:
     return not comparable or bool(words & quote_words or han & quote_han)
 
 
-def validate_quotes(raw: str, sources_meta, retrieval_query: str):
+_LATENCY_QUESTION = re.compile(r"\b(?:latency|milliseconds?|response time)\b|毫秒|耗时|延迟", re.I)
+_QUESTION_DURATION = re.compile(r"\bhow long\b|保存.{0,3}多久|多少天|保留.{0,3}多久|几天", re.I)
+_DATE_QUESTION = re.compile(r"\b(?:which date|what date|which month|what month|which year|what year|when was)\b|哪年|哪月|日期", re.I)
+_PERCENT_QUESTION = re.compile(r"\b(?:accuracy|precision|recall|percentage|percent|exact match)\b|准确率|召回率|百分之", re.I)
+_COUNT_QUESTION = re.compile(r"\bhow many\b|多少[个篇件词项次份]|几个|几篇|几词|几项", re.I)
+_NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+_MONTH_YEAR = (r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+               r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?"
+               r"\s+(?:\d{1,2}(?:st|nd|rd|th)?[,\s]+)?(?:19|20)\d{2}\b")
+_UNIT = {
+    "time": r"(?:ms|milliseconds?|sec(?:ond)?s?|minutes?|hours?|days?|weeks?|months?|years?)\b|毫秒|秒|分钟|小时|天|周|月|年",
+    "milliseconds": r"(?:ms|milliseconds?)\b|毫秒",
+    "count": r"(?:[kmb]\b|million\b|billion\b|trillion\b|words?\b|parameters?\b|passages?\b|"
+             r"documents?\b|chunks?\b|word\s*pieces?\b|tokens?\b|examples?\b|pairs?\b|"
+             r"samples?\b|training\s+instances?\b)|万|亿|个|天|篇|对|词|块|条|参数",
+}
+_HARD_ABBR = re.compile(r"\b(?:[A-Z]{2,}(?:[\s-]+[A-Z]{2,})+|[A-Z]{1,6}\d{1,5}[A-Z]{0,3})\b")
+
+
+def _has_unit(text, kind):
+    return bool(re.search(rf"(?<![\d.]){_NUMBER}\s*(?:{_UNIT[kind]})", text, re.I))
+
+
+def _required_abbreviations(query, scope):
+    from src.hybrid import alias_key
+    aliases = {term for a in (() if scope is None else scope.aliases) for term in a.split()}
+    for match in _HARD_ABBR.finditer(query):
+        phrase = alias_key(match.group())
+        if not phrase or set(phrase.split()) & aliases or phrase in {"pdf", "rag api"}:
+            continue
+        yield phrase
+
+
+def _evidence_has_required_shape(query, excerpt, src, scope):
+    """Match observable metrics/qualifiers, not general semantic truth."""
+    from src.hybrid import alias_key
+    shown = alias_key(excerpt)
+    supporting = alias_key(src.get("_context") or excerpt)
+    # Named exact identifiers may sit on the header or adjoining source lines,
+    # but not in an unrelated document or an earlier chat response.
+    for phrase in _required_abbreviations(query, scope):
+        if not re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", supporting):
+            return False
+    if _LATENCY_QUESTION.search(query):
+        units = "milliseconds" if re.search(r"\bmilliseconds?\b|毫秒", query, re.I) else "time"
+        if not _has_unit(excerpt, units):
+            return False
+    if _QUESTION_DURATION.search(query) and not _has_unit(excerpt, "time"):
+        return False
+    if _DATE_QUESTION.search(query) and not re.search(
+            _MONTH_YEAR + r"|\b(?:19|20)\d{2}[–-]\d{1,2}(?:[–-]\d{1,2})?\b|(?:19|20)\d{2}年\d{1,2}月",
+            excerpt, re.I):
+        if not re.search(r"\bwhich year\b|\bwhat year\b|哪年",query,re.I) or not re.search(r"(?:19|20)\d{2}",excerpt):
+            return False
+    if _PERCENT_QUESTION.search(query):
+        percentage = re.search(rf"{_NUMBER}\s*(?:%|percent\b)", excerpt, re.I)
+        # A numeric row can omit the percent symbols but must still be a grid.
+        table_row = src.get("_table") and len(re.findall(r"(?<!\w)\d+\.\d+(?!\w)",excerpt)) >= 2
+        if not percentage and not table_row:
+            return False
+    if _COUNT_QUESTION.search(query) and not any((_LATENCY_QUESTION.search(query),
+                                                  _QUESTION_DURATION.search(query),
+                                                  _PERCENT_QUESTION.search(query))):
+        if not _has_unit(excerpt, "count") and not src.get("_table"):
+            return False
+    return True
+
+
+
+def validate_quotes(raw: str, sources_meta, retrieval_query: str, *, scope=None):
     """Treat model output as untrusted selections, never as an answer to render."""
     if len(raw) > MAX_MODEL_CHARS:
         return []
@@ -124,10 +194,15 @@ def validate_quotes(raw: str, sources_meta, retrieval_query: str):
         quote = normalize_quote(quote)
         src = sources[index]
         # Render the exact normalized text from the source, not a free-form claim.
-        if quote in seen or quote not in src["_quotes"] or not _shares_topic(query_terms, quote):
+        if (quote in seen or quote not in src["_quotes"] or not _shares_topic(query_terms, quote)
+                or not _evidence_has_required_shape(retrieval_query, quote, src, scope)):
             continue
         seen.add(quote)
         results.append((src, quote))
         if len(results) >= 4:
             break
+    expected = set(() if scope is None else scope.ids)
+    cited = {src.get("document_id") for src, _ in results}
+    if expected and not expected <= cited:
+        return []  # Do not present an incomplete comparison as answered.
     return results

@@ -12,6 +12,7 @@
 
 import os
 import logging
+import re
 from typing import List, Dict, Type
 from zipfile import ZipFile
 
@@ -34,6 +35,9 @@ from src.exceptions import DocumentLoadError, UnsupportedFormatError
 # 模块级日志
 # ---------------------------------------------------------------------------
 logger = logging.getLogger(__name__)
+
+from pypdf import PdfReader
+from src.hybrid import paper_aliases
 
 # ---------------------------------------------------------------------------
 # 支持的文件扩展名 → (Loader 类, 是否需要 encoding 参数)
@@ -146,7 +150,58 @@ def _normalize_metadata(chunks: List[Document]) -> List[Document]:
 # 对外暴露的核心 API
 # ===================================================================
 
-def load_single_file(file_path: str) -> List[Document]:
+
+# Supplement flow text with adjacent original layout lines around numeric tables.
+# Values are not inferred from column names and no row/column word is generated.
+_TABLE_ROW = re.compile(r"(?:\s{2,}[-+−]?\d[\d,.%±+-]*){2,}")
+_TABLE_LIMIT = 100
+
+
+def _pdf_table_views(path, docs, aliases):
+    if len(docs) > _TABLE_LIMIT:
+        return []
+    output = []
+    try:
+        reader = PdfReader(path)
+        for doc in docs:
+            original = doc.page_content
+            if len(re.findall(r"\d+(?:\.\d+)?", original)) < 4:
+                continue
+            page = doc.metadata.get("page")
+            if type(page) is not int:
+                continue
+            try:
+                layout = reader.pages[page].extract_text(extraction_mode="layout")
+            except Exception:
+                continue  # Keep the regular PDF extraction.
+            lines = layout.splitlines()
+            numbers = [i for i, line in enumerate(lines) if _TABLE_ROW.search(line)]
+            if len(numbers) < 2:
+                continue
+            groups = [[numbers[0]]]
+            for i in numbers[1:]:
+                if i - groups[-1][-1] <= 3:
+                    groups[-1].append(i)
+                else:
+                    groups.append([i])
+            for group in groups:
+                if len(group) < 2:
+                    continue
+                prev = max(0, group[0] - 4)
+                caption = next((i for i in range(group[-1]+1, min(len(lines), group[-1]+4))
+                                if re.search(r"\btable\s+\d+\b", lines[i], re.I)), None)
+                end = group[-1]+1 if caption is None else caption+1
+                block = "\n".join(lines[prev:end]).strip("\n")
+                if block.strip():
+                    output.append(Document(page_content=block, metadata={**doc.metadata,
+                                                                         "paper_aliases": aliases,
+                                                                         "evidence_kind": "pdf_table"}))
+    except Exception as exc:
+        logger.info("未能补充 PDF 表格排版视图：%s", type(exc).__name__)
+    return output
+
+
+def load_single_file(file_path: str, *, public_name: str | None = None) -> List[Document]:
     """加载单个学术文档，按递归字符策略分块后返回。
 
     支持格式：PDF / DOCX / TXT / MD。
@@ -175,6 +230,14 @@ def load_single_file(file_path: str) -> List[Document]:
         loader = _create_loader(file_path)
         raw_docs: List[Document] = loader.load()
         logger.info("原始文档加载完成，共 %d 页/段", len(raw_docs))
+
+        if raw_docs and file_path.lower().endswith(".pdf"):
+            first = raw_docs[0]
+            filename = public_name or os.path.basename(file_path)
+            aliases = "|".join(paper_aliases(filename, first.metadata.get("title"), first.page_content))
+            for doc in raw_docs:
+                doc.metadata["paper_aliases"] = aliases
+            raw_docs.extend(_pdf_table_views(file_path, raw_docs, aliases))
 
         # 2. 执行递归分块
         splitter = _create_splitter()

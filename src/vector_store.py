@@ -27,6 +27,7 @@ from langchain_openai import OpenAIEmbeddings
 
 from config import config
 from src.document_loader import LOADER_MAP, load_single_file
+from src.hybrid import LexicalIndex
 from src.exceptions import DocumentLoadError, EmbeddingError, IndexIncompleteError, VectorStoreError
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,8 @@ _recovery_message = ("索引不完整：目录清单与向量数据不匹配。�
 _store_lock = threading.RLock()
 _store: Optional[Chroma] = None
 _embeddings = None
+_lexical_cache = None
+_LEXICAL_CHUNK_LIMIT = 20000
 
 
 @dataclass(frozen=True)
@@ -289,7 +292,7 @@ def ingest_file(filename: str, content: bytes, document_id: str | None = None) -
         path = Path(directory) / ("upload" + suffix)
         path.write_bytes(content)
         try:
-            chunks = load_single_file(str(path))
+            chunks = load_single_file(str(path), public_name=name)
         except DocumentLoadError:
             raise DocumentLoadError(f"无法读取 {name}，请检查文件格式或是否损坏。") from None
     return index_document(name, chunks, hashlib.sha256(content).hexdigest(), document_id)
@@ -328,7 +331,7 @@ def list_documents() -> list[dict]:
             "SELECT id, filename, chunks FROM documents ORDER BY filename, id")]
 
 
-def similarity_search(query: str, top_k: int | None = None) -> list[Document]:
+def similarity_search(query: str, top_k: int | None = None, *, document_ids=()) -> list[Document]:
     if not query or not query.strip():
         raise ValueError("查询字符串不能为空")
     k = config.TOP_K if top_k is None else top_k
@@ -336,7 +339,8 @@ def similarity_search(query: str, top_k: int | None = None) -> list[Document]:
         raise ValueError("检索条数必须在 1–100 之间")
     store = init_vector_store()
     with _catalog() as conn:
-        active = [row[0] for row in conn.execute("SELECT version_key FROM documents")]
+        rows = conn.execute("SELECT id, version_key FROM documents").fetchall()
+    active = [r["version_key"] for r in rows if not document_ids or r["id"] in document_ids]
     if not active:
         return []
     try:
@@ -350,3 +354,60 @@ def similarity_search(query: str, top_k: int | None = None) -> list[Document]:
     if not results:
         raise IndexIncompleteError(_recovery_message)
     return results
+
+
+def get_lexical_index():
+    """Reload atomically when the active versions change; never index retired versions."""
+    global _lexical_cache
+    store = init_vector_store()
+    with _store_lock:
+        with _catalog() as conn:
+            rows = conn.execute("SELECT version_key, chunks FROM documents ORDER BY id").fetchall()
+        active = tuple(r["version_key"] for r in rows)
+        if _lexical_cache is not None and _lexical_cache[0] is store and _lexical_cache[1] == active:
+            return _lexical_cache[2]
+        total = sum(r["chunks"] for r in rows)
+        chunks = []
+        if active and total <= _LEXICAL_CHUNK_LIMIT:
+            for offset in range(0, total, 256):
+                got = store.get(where={"version_key": {"$in": list(active)}},
+                                include=["documents", "metadatas"], limit=256, offset=offset)
+                chunks.extend(Document(page_content=text, metadata=metadata or {})
+                              for text, metadata in zip(got["documents"] or [], got["metadatas"] or []))
+            if len(chunks) != total:
+                _verify_active_vectors(store)
+                raise IndexIncompleteError(_recovery_message)
+        elif total > _LEXICAL_CHUNK_LIMIT:
+            logger.info("本地语料超过混合索引上限，使用向量检索。")
+        result = LexicalIndex(chunks)
+        _lexical_cache = store, active, result
+        return result
+
+
+def hybrid_candidates(query, k, *, scope=None):
+    lexical = get_lexical_index()
+    scope = lexical.scope(query) if scope is None else scope
+    if not lexical.chunks:
+        return similarity_search(query, top_k=k)
+    ids = scope.ids
+    terms = lexical.keywords(query, scope)
+    # Reserve separate coverage for explicit source documents. Strip only
+    # matched title/alias terms from sparse search; retain the semantic prompt.
+    if len(ids) > 1:
+        # Split lookups by the requested paper, rather than expecting an
+        # undifferentiated top-k list to find two independent sources.
+        each = max(4, k // len(ids))
+        groups = [lexical.fusion(similarity_search(query, top_k=each, document_ids=(identity,)),
+                                 lexical.candidates(terms, (identity,), each), terms)
+                  for identity in ids]
+        # Keep locally strongest hits near the top while reserving coverage.
+        return [group[i] for i in range(max(map(len, groups), default=0))
+                for group in groups if i < len(group)]
+    dense = (similarity_search(query, top_k=k, document_ids=ids)
+             if ids else similarity_search(query, top_k=k))
+    sparse = lexical.candidates(terms, ids, k)
+    return lexical.fusion(dense, sparse, terms)
+
+
+def paper_scope(query):
+    return get_lexical_index().scope(query)

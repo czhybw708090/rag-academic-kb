@@ -31,6 +31,7 @@ from src import vector_store
 from src.reranker import rerank, is_reranker_available
 from src.exceptions import RetrievalError, GenerationError, RAGException
 from src.evidence import MAX_MODEL_CHARS, looks_like_followup, quote_candidates, retrieval_plan, validate_quotes
+from src.hybrid import balanced_finish
 
 # ---------------------------------------------------------------------------
 # 模块级日志
@@ -83,16 +84,20 @@ SYSTEM_PROMPT = """你是学术知识库的资料摘录助手。只选择参考�
 # ===================================================================
 
 def _retrieve_for_query(query: str, *, top_k: int | None = None,
-                        use_rerank: bool | None = None) -> List[Document]:
+                        use_rerank: bool | None = None, scope=None) -> List[Document]:
     k = config.TOP_K if top_k is None else top_k
     enabled = config.USE_RERANK if use_rerank is None else use_rerank
     if not 1 <= k <= 20:
         raise ValueError("检索条数必须在 1–20 之间")
     try:
+        scope = vector_store.paper_scope(query) if scope is None else scope
+        if scope.ambiguous or len(scope.ids) > k:
+            return []
+        pool = max(config.RERANK_PREFETCH_K, k * 2)
+        docs = vector_store.hybrid_candidates(query, pool, scope=scope)
         if enabled and is_reranker_available():
-            docs = vector_store.similarity_search(query, top_k=max(config.RERANK_PREFETCH_K, k * 2))
-            return rerank(query, docs, top_k=k, enabled=True)
-        return vector_store.similarity_search(query, top_k=k)
+            docs = rerank(query, docs, top_k=pool, enabled=True)
+        return balanced_finish(docs, scope.ids, k)
     except RAGException:
         raise
     except Exception:
@@ -145,7 +150,9 @@ def _build_context(docs: List[Document]) -> Tuple[str, List[Dict[str, Any]]]:
             "snippet": snippet,
             "document_id": meta.get("document_id"),
             "rerank_score": rerank_score,
-            "_quotes": quote_candidates(content, is_pdf=page is not None),
+            "_quotes": quote_candidates(content, is_pdf=page is not None and meta.get("evidence_kind") != "pdf_table"),
+            "_table": meta.get("evidence_kind") == "pdf_table",
+            "_context": content,
         })
 
     context_text = "\n---\n".join(context_parts)
@@ -230,8 +237,8 @@ _NO_VERIFIABLE_EVIDENCE = (
 )
 
 
-def _response(raw, sources_meta, started_at, retrieval_query):
-    picks = validate_quotes(raw, sources_meta, retrieval_query) if sources_meta else []
+def _response(raw, sources_meta, started_at, retrieval_query, scope=None):
+    picks = validate_quotes(raw, sources_meta, retrieval_query, scope=scope) if sources_meta else []
     sources = {}
     if picks:
         answer = "可核对的原文摘录：\n" + "\n".join(
@@ -240,7 +247,7 @@ def _response(raw, sources_meta, started_at, retrieval_query):
         snippets = {}
         for src, quote in picks:
             index = src["index"]
-            sources[index] = {k: v for k, v in src.items() if k != "_quotes"}
+            sources[index] = {k: v for k, v in src.items() if not k.startswith("_")}
             snippets.setdefault(index, []).append(quote)
         for index, src in sources.items():
             src["snippet"] = "\n".join(snippets[index])
@@ -283,12 +290,15 @@ def _prepared_request(query, chat_history, *, top_k, use_rerank, memory_window):
     window = config.MEMORY_WINDOW if memory_window is None else memory_window
     retrieval_query, related = retrieval_plan(query, chat_history, window)
     if not related and looks_like_followup(query):
-        return retrieval_query, None, []
-    docs = _retrieve_for_query(retrieval_query, top_k=top_k, use_rerank=use_rerank)
+        return retrieval_query, None, [], None
+    scope = vector_store.paper_scope(query)
+    if related and not scope.ids and not scope.ambiguous:
+        scope = vector_store.paper_scope(retrieval_query)
+    docs = _retrieve_for_query(retrieval_query, top_k=top_k, use_rerank=use_rerank, scope=scope)
     if not docs:
-        return retrieval_query, [], []
+        return retrieval_query, [], [], scope
     context, sources = _build_context(docs)
-    return retrieval_query, sources, _build_messages(query, context, related, memory_window=window)
+    return retrieval_query, sources, _build_messages(query, context, related, memory_window=window), scope
 
 
 def generate_answer(query: str, chat_history=None, *, top_k=None,
@@ -298,10 +308,10 @@ def generate_answer(query: str, chat_history=None, *, top_k=None,
         raise ValueError("查询字符串不能为空")
     started_at = time.monotonic()
     try:
-        retrieval_query, sources, messages = _prepared_request(
+        retrieval_query, sources, messages, scope = _prepared_request(
             query, chat_history, top_k=top_k, use_rerank=use_rerank, memory_window=memory_window)
         raw = _text_content(_get_llm().invoke(messages)) if sources else ""
-        return _response(raw, sources, started_at, retrieval_query)
+        return _response(raw, sources, started_at, retrieval_query, scope)
     except Exception as exc:
         logger.warning("问答失败: %s", type(exc).__name__)
         return _error_result(_public_error(exc))
@@ -314,7 +324,7 @@ def stream_answer(query: str, chat_history=None, *, top_k=None,
     if not query or not query.strip():
         return _error_result("查询字符串不能为空")
     try:
-        retrieval_query, sources, messages = _prepared_request(
+        retrieval_query, sources, messages, scope = _prepared_request(
             query, chat_history, top_k=top_k, use_rerank=use_rerank, memory_window=memory_window)
         parts = []
         size = 0
@@ -333,7 +343,7 @@ def stream_answer(query: str, chat_history=None, *, top_k=None,
                 close = getattr(stream, "close", None)
                 if close:
                     close()
-        result = _response("".join(parts), sources, started_at, retrieval_query)
+        result = _response("".join(parts), sources, started_at, retrieval_query, scope)
         yield result["answer"]
         return result
     except Exception as exc:
