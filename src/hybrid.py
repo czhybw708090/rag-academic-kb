@@ -17,7 +17,7 @@ _LATIN = re.compile(r"[^\W_]+", re.UNICODE)
 _WORDS = re.compile(r"[\w]+", re.UNICODE)
 _PUBLISHER = re.compile(r"^(published as|proceedings of|arxiv:|anonymous authors|under review|copyright|submitted)", re.I)
 _METHOD = re.compile(
-    r"\b(?:we (?:introduce|present|propose|call|name)|dubbed|named)\s+(?:the\s+)?"
+    r"\b(?i:we (?:introduce|present|propose|call|name|refer to (?:it|our (?:model|method|approach|system)) as)|dubbed|named)\s+(?i:the\s+)?"
     r"([A-Z][A-Z\d\-]{2,}|[A-Z][A-Za-z0-9]+(?:-[a-zA-Z][A-Za-z0-9]*){1,4})\b"
 )
 _EXPANSION = re.compile(r"\b((?:[A-Z][a-z]+[\s-]+){1,6}[A-Z][a-z]+)\s*\(([A-Z][A-Za-z0-9]{2,12})\)")
@@ -41,7 +41,7 @@ def alias_key(text):
     return " ".join(_WORDS.findall(normal(text).casefold()))
 
 
-def paper_aliases(filename, metadata_title, first_page):
+def paper_aliases(filename, metadata_title, first_page, *, introduction=""):
     """Use title lines, common title-acronym formation and locally declared method names."""
     if not first_page.strip():
         return ()
@@ -80,8 +80,12 @@ def paper_aliases(filename, metadata_title, first_page):
         if "".join(w[0].lower() for w in _WORDS.findall(name)) == short.lower():
             if raw_title and (set(tokens(name)) & set(tokens(raw_title))):
                 options.update((alias_key(name), alias_key(short)))
-    for match in _METHOD.finditer(first_page[:2100]):
-        options.add(alias_key(match.group(1)))
+    for match in _METHOD.finditer(first_page[:2200] + "\n" + introduction[:13500]):
+        name = match.group(1)
+        options.add(alias_key(name))
+        parts = name.split("-")
+        if 3 <= len(parts) <= 5 and all(part.isalpha() for part in parts):
+            options.add("".join(part[0].lower() for part in parts))
     # A user-assigned distinctive filename can also be an explicit query.
     stem = Path(filename).stem
     if len(stem) >= 3 and not re.fullmatch(r"(?:paper|document|article|scan|pdf)[\W_\d]*", stem, re.I):

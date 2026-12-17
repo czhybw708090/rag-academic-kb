@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 from pypdf import PdfReader
 from src.hybrid import paper_aliases
+from src.pdf_grid import layout_grids
 
 # ---------------------------------------------------------------------------
 # 支持的文件扩展名 → (Loader 类, 是否需要 encoding 参数)
@@ -174,6 +175,9 @@ def _pdf_table_views(path, docs, aliases):
                 layout = reader.pages[page].extract_text(extraction_mode="layout")
             except Exception:
                 continue  # Keep the regular PDF extraction.
+            for label, body in layout_grids(layout):
+                output.append(Document(page_content=body, metadata={**doc.metadata,
+                    "paper_aliases": aliases, "evidence_kind": "pdf_table_grid", "table_number": label}))
             lines = layout.splitlines()
             numbers = [i for i, line in enumerate(lines) if _TABLE_ROW.search(line)]
             if len(numbers) < 2:
@@ -234,14 +238,18 @@ def load_single_file(file_path: str, *, public_name: str | None = None) -> List[
         if raw_docs and file_path.lower().endswith(".pdf"):
             first = raw_docs[0]
             filename = public_name or os.path.basename(file_path)
-            aliases = "|".join(paper_aliases(filename, first.metadata.get("title"), first.page_content))
+            intro = "\n".join(doc.page_content for doc in raw_docs[1:4])
+            aliases = "|".join(paper_aliases(filename, first.metadata.get("title"), first.page_content,
+                                             introduction=intro))
             for doc in raw_docs:
                 doc.metadata["paper_aliases"] = aliases
             raw_docs.extend(_pdf_table_views(file_path, raw_docs, aliases))
 
         # 2. 执行递归分块
         splitter = _create_splitter()
-        chunks: List[Document] = splitter.split_documents(raw_docs)
+        chunks: List[Document] = splitter.split_documents([doc for doc in raw_docs
+                    if doc.metadata.get("evidence_kind") != "pdf_table_grid"])
+        chunks.extend(doc for doc in raw_docs if doc.metadata.get("evidence_kind") == "pdf_table_grid")
         logger.info("分块完成，共产生 %d 个文本块", len(chunks))
 
         # 3. 规范化元数据

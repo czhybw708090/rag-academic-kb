@@ -27,7 +27,7 @@ from langchain_openai import OpenAIEmbeddings
 
 from config import config
 from src.document_loader import LOADER_MAP, load_single_file
-from src.hybrid import LexicalIndex
+from src.hybrid import LexicalIndex, evidence_id
 from src.exceptions import DocumentLoadError, EmbeddingError, IndexIncompleteError, VectorStoreError
 
 logger = logging.getLogger(__name__)
@@ -406,7 +406,15 @@ def hybrid_candidates(query, k, *, scope=None):
     dense = (similarity_search(query, top_k=k, document_ids=ids)
              if ids else similarity_search(query, top_k=k))
     sparse = lexical.candidates(terms, ids, k)
-    return lexical.fusion(dense, sparse, terms)
+    fused = lexical.fusion(dense, sparse, terms)
+    from src.pdf_grid import contains_table_caption, table_name
+    if (name:=table_name(query)) is not None:
+        grid_matches = [d for d in lexical.chunks
+                        if (not ids or d.metadata.get("document_id") in ids)
+                        and (d.metadata.get("table_number")==name or (ids and contains_table_caption(d.page_content,name)))]
+        present = {evidence_id(d) for d in fused}
+        fused += [d for d in grid_matches if evidence_id(d) not in present][:100]
+    return fused
 
 
 def paper_scope(query):

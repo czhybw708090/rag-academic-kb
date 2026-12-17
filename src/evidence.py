@@ -37,6 +37,19 @@ _IGNORE_ZH = re.compile(
 )
 MAX_MODEL_CHARS = 10000
 _SENTENCE_BREAK = re.compile(r"(?<=[。！？])\s*|(?<=[.?!])\s+|\n+")
+_ABBREVIATION = re.compile(r"\b(?:Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.$", re.I)
+
+
+def _literal_units(display):
+    start = 0
+    for boundary in _SENTENCE_BREAK.finditer(display):
+        # A printed month abbreviation is part of the same original date.
+        if (_ABBREVIATION.search(display[start:boundary.start()]) and
+                re.match(r"\d", display[boundary.end():])):
+            continue
+        yield display[start:boundary.start()]
+        start = boundary.end()
+    yield display[start:]
 
 
 def looks_like_followup(query: str) -> bool:
@@ -69,7 +82,7 @@ def quote_candidates(content: str, *, is_pdf: bool) -> frozenset[str]:
     result = set()
     for para in re.split(r"\n\s*\n", content):
         display = normalize_quote(para) if is_pdf else para
-        for unit in (para, *_SENTENCE_BREAK.split(display)):
+        for unit in (para, *_literal_units(display)):
             normalized = normalize_quote(unit)
             if 3 <= len(normalized) <= 800 and any(ch.isalpha() for ch in normalized):
                 result.add(normalized)
@@ -129,10 +142,143 @@ def _required_abbreviations(query, scope):
         yield phrase
 
 
+_PARAMETER_QUERY = re.compile(r"\bparameters?\b(?=.{0,30}\b(?:count|size))|"
+                              r"\b(?:how many|count|number).{0,30}\bparameters?\b|参数量|多少参数", re.I)
+_BASE_SIZE_QUERY = re.compile(r"\b(?:model sizes?|sizes? of (?:the )?models?)\b|模型规模|模型尺寸", re.I)
+_GPU_QUERY = re.compile(r"\b(?:gpu|graphics card)\b.{0,30}\b(?:memory|vram)\b|gpu.{0,8}显存", re.I)
+_DATE_DETAIL = re.compile(r"\b(?:month and year|year and month|dump date|release date|full date)\b|年月|具体日期", re.I)
+_DOC_COUNT = re.compile(r"\bhow many\s+(?:\w+\s+){0,3}documents\b|多少(?:份|篇)?文档", re.I)
+_MODEL_SCALE = re.compile(r"(?<![\w.])" + _NUMBER + r"\s*(?:[kmbt]\b|million\b|billion\b|trillion\b)", re.I)
+_DOCUMENT_COUNT = re.compile(r"(?<![\w.])"+_NUMBER+r"\s*(?:[kmbt]\b|million\b|billion\b|trillion\b)?\s+"
+                             r"(?:\w+\s+){0,1}documents\b|\d+(?:\.\d+)?\s*(?:万|亿)?\s*(?:份|篇)?文档", re.I)
+_PARAMETERS = re.compile(r"\bparameters?\b|参数", re.I)
+_MEMORY_QUANTITY = re.compile(r"(?<!\w)"+_NUMBER+r"\s*(?:[kmgt]i?b)\b", re.I)
+_CARD_LABEL = re.compile(r"\b(?=[A-Z0-9-]{2,14}\b)[A-Z]+[0-9][A-Z0-9-]*\b")
+_QUANTIFIER = re.compile(r"\b(?:both|base and large|respectively|each)\b|分别|两种", re.I)
+
+
+def query_shape(query):
+    if _GPU_QUERY.search(query):
+        return "memory"
+    if _PARAMETER_QUERY.search(query):
+        return "parameters"
+    if _BASE_SIZE_QUERY.search(query):
+        return "size"
+    if _DOC_COUNT.search(query):
+        return "documents"
+    if (_DATE_QUESTION.search(query) or _DATE_DETAIL.search(query)) and not re.search(
+            r"\b(?:which|what) year\b|哪年",query,re.I):
+        return "date"
+    return None
+
+
+def evidence_focus(query, excerpt, mode):
+    """High-precision type cue; only these shapes get local evidence fallback."""
+    phrase = re.sub(r"(?<=[A-Za-z])-\s+(?=[a-z])", "", excerpt)
+    if mode in {"parameters", "size"}:
+        amounts = _MODEL_SCALE.findall(phrase)
+        if mode == "parameters" and not _PARAMETERS.search(phrase):
+            return False
+        if mode == "size" and not re.search(r"\b(?:base|model|generator|architecture|parameter)\b|模型",phrase,re.I):
+            return False
+        if not amounts or (_QUANTIFIER.search(query) and len(set(a.casefold() for a in amounts))<2):
+            return False
+        for required in ("generator", "base", "large"):
+            if re.search(rf"\b{required}\b", query,re.I) and not re.search(rf"\b{required}\b",phrase,re.I):
+                return False
+    if mode == "memory":
+        memory = _MEMORY_QUANTITY.search(phrase)
+        if not memory or not _CARD_LABEL.search(phrase[:memory.start()]):
+            return False
+    if mode == "documents" and not _DOCUMENT_COUNT.search(phrase):
+        return False
+    if mode == "date":
+        if not re.search(_MONTH_YEAR+r"|\b(?:19|20)\d{2}[–-]\d{1,2}(?:[–-]\d{1,2})?\b|(?:19|20)\d{2}年\d{1,2}月",phrase,re.I):
+            return False
+        if re.search(r"\b(?:dump|release|full) date\b|具体日期",query,re.I) and not re.search(
+            r"\b[A-Z][a-z]+\.?\s+\d{1,2},?\s+(?:19|20)\d{2}\b|\b(?:19|20)\d{2}-\d{1,2}-\d{1,2}\b", phrase, re.I):
+            return False
+    if mode in {"documents","date"} and re.search(r"\bwikipedia\b",query,re.I) and not re.search(r"\bwikipedia\b",phrase,re.I):
+        return False
+    return True
+
+
+def _best_specific_quote(source, query, scope, mode):
+    from src.hybrid import tokens
+    if source.get("_table"):
+        return None  # Grid rows need explicit column alignment, not prose rules.
+    qwords = set(tokens(query))
+    ranked = []
+    for quote in source["_quotes"]:
+        if (_shares_topic(_terms(query),quote) and evidence_focus(query,quote,mode)
+                and _evidence_has_required_shape(query,quote,source,scope)):
+            exact = set(tokens(quote))
+            ranked.append((len(qwords & exact), -len(quote), quote))
+    return max(ranked, default=None)
+
+
+def complete_specific_evidence(query, sources, scope, picked):
+    """Find one type-checked literal source per named paper if the model misses it."""
+    mode = query_shape(query)
+    if not sources or not mode or scope is None or not scope.ids:
+        return picked
+    per_doc = {src.get("document_id"): (src, quote) for src,quote in reversed(picked)}
+    for identity in scope.ids:
+        if identity in per_doc:
+            continue
+        candidates = []
+        for source in sources:
+            if source.get("document_id")==identity and (rank:=_best_specific_quote(source,query,scope,mode)):
+                candidates.append((rank,-source["index"],source))
+        if not candidates:
+            return []
+        best, _, source = max(candidates, key=lambda x:(x[0],x[1]))
+        per_doc[identity] = source,best[-1]
+    return [per_doc[i] for i in scope.ids]
+
+
+def prioritize_typed_evidence(docs, query, scope):
+    """Keep ambiguous queries in the normal rank; promote one well-typed chunk per named source."""
+    from src.pdf_grid import asks_table_value, contains_table_caption, match_grid, table_name
+    if asks_table_value(query):
+        name = table_name(query)
+        grids = [d for d in docs if d.metadata.get("table_number")==name]
+        winner = [(m.score,d) for d in grids if (m:=match_grid(query,d.page_content))]
+        winner.sort(key=lambda t:-t[0])
+        if len(winner)==1 or (len(winner)>1 and winner[0][0]>winner[1][0]):
+            return [winner[0][1]]+[d for d in docs if d is not winner[0][1]]
+        return docs
+    name = table_name(query)
+    if name and scope.ids:
+        with_caption = [doc for doc in docs if contains_table_caption(doc.page_content,name)]
+        if with_caption:
+            # At least one real numbered-table caption; prose mentions do not
+            # establish the location of that table.
+            return with_caption[:1]+[d for d in docs if d is not with_caption[0]]
+    mode = query_shape(query)
+    if not mode or not scope.ids:
+        return docs
+    head = []
+    for identity in scope.ids:
+        for doc in docs:
+            if (doc.metadata.get("document_id") != identity or
+                    doc.metadata.get("evidence_kind") in {"pdf_table","pdf_table_grid"}):
+                continue
+            if any(evidence_focus(query,unit,mode) for unit in quote_candidates(doc.page_content,is_pdf=True)):
+                head.append(doc)
+                break
+    return head+[d for d in docs if all(d is not h for h in head)]
+
+
 def _evidence_has_required_shape(query, excerpt, src, scope):
     """Match observable metrics/qualifiers, not general semantic truth."""
     from src.hybrid import alias_key
-    shown = alias_key(excerpt)
+    from src.pdf_grid import contains_table_caption, table_name
+    if (name:=table_name(query)) and not contains_table_caption(src.get("_context") or excerpt,name):
+        return False
+    mode = query_shape(query)
+    if mode and not evidence_focus(query, excerpt, mode):
+        return False
     supporting = alias_key(src.get("_context") or excerpt)
     # Named exact identifiers may sit on the header or adjoining source lines,
     # but not in an unrelated document or an earlier chat response.
@@ -203,6 +349,7 @@ def validate_quotes(raw: str, sources_meta, retrieval_query: str, *, scope=None)
             break
     expected = set(() if scope is None else scope.ids)
     cited = {src.get("document_id") for src, _ in results}
-    if expected and not expected <= cited:
-        return []  # Do not present an incomplete comparison as answered.
-    return results
+    if not results or (expected and not expected <= cited):
+        results = complete_specific_evidence(retrieval_query, sources_meta, scope, results)
+    # This invariant is independent of the model and of the numeric fallback.
+    return results if expected <= {src.get("document_id") for src,_ in results} else []
